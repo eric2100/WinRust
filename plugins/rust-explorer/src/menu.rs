@@ -16,6 +16,7 @@ struct Entry {
     glyph: &'static str,
     checked: bool,
     shell: bool,
+    access: Option<u8>,
     default: bool,
     bitmap: HBITMAP,
     checkmarks: [HBITMAP; 2], // unchecked, checked: borrowed from the Shell menu
@@ -36,7 +37,7 @@ unsafe fn insert(m: HMENU, id: usize, label: &str, glyph: &'static str, checked:
 #[allow(clippy::too_many_arguments)]
 unsafe fn insert_as(m: HMENU, id: usize, label: &str, glyph: &'static str, checked: bool, sep: bool, sub: HMENU, off: bool) {
     let label: Vec<u16> = label.encode_utf16().chain([0]).collect();
-    let mut e = Box::new(Entry { msaa_sig: 0xAA0D_F00D, msaa_len: label.len() as u32 - 1, msaa_text: ptr::null(), label, glyph, checked, shell: false, default: false, bitmap: ptr::null_mut(), checkmarks: [ptr::null_mut(); 2], sep, sub: !sub.is_null(), off });
+    let mut e = Box::new(Entry { msaa_sig: 0xAA0D_F00D, msaa_len: label.len() as u32 - 1, msaa_text: ptr::null(), label, glyph, checked, access: None, shell: false, default: false, bitmap: ptr::null_mut(), checkmarks: [ptr::null_mut(); 2], sep, sub: !sub.is_null(), off });
     e.msaa_text = e.label.as_ptr();
     let mut mi: MENUITEMINFOW = std::mem::zeroed();
     mi.cbSize = size_of::<MENUITEMINFOW>() as u32;
@@ -59,6 +60,48 @@ unsafe fn insert_as(m: HMENU, id: usize, label: &str, glyph: &'static str, check
 
 pub unsafe fn item(m: HMENU, id: usize, glyph: &'static str, label: &str, checked: bool) {
     insert(m, id, label, glyph, checked, false, std::ptr::null_mut());
+}
+
+// Open, cut, copy, copy path, rename, delete, properties | paste, new, select all.
+// Keep the two groups independent: the user only sees one popup at a time.
+pub(super) fn access_keys(lang: winrust_common::Lang) -> [u8; 10] {
+    use winrust_common::Lang::*;
+    *match lang {
+        ZhTw | Zh | Ja | Ko => b"OTCAMDRPWA",
+        De => b"OAKPULREVW",
+        Es => b"ATCPNESVWL",
+        Fr => b"OUCARSPLNT",
+        Pt => b"ARCPNEDVWT",
+        Tr => b"AEKYSDOZNT",
+        Cs => b"OVKCPDSWNA",
+        En | Ru | Uk => b"OXCAMDRVWA",
+    }
+}
+
+// Only built-in commands opt in. Never parse a path or an extension's name as a key.
+pub(super) unsafe fn access_item(m: HMENU, id: usize, glyph: &'static str, label: &str, key: u8, hint: &str, sub: HMENU) {
+    let mut caption = format!("{label} ({})", char::from(key));
+    if !hint.is_empty() {
+        caption.push('\t');
+        caption.push_str(hint);
+    }
+    insert(m, id, &caption, glyph, false, false, sub);
+    ITEMS.with_borrow_mut(|v| if let Some(e) = v.last_mut() { e.access = Some(key); });
+}
+
+pub(super) unsafe fn file_item(m: HMENU, id: u32, glyph: &'static str, label: &str) {
+    use winrust_common::shortcuts::{get, Action};
+    let (index, hint) = match id {
+        crate::MENU_OPEN => (0, "Enter".into()),
+        crate::MENU_CUT => (1, "Ctrl+X".into()),
+        crate::MENU_COPY => (2, "Ctrl+C".into()),
+        crate::MENU_COPY_PATH => (3, get(Action::ExplorerCopyPath).display()),
+        crate::MENU_RENAME => (4, get(Action::ExplorerRename).display()),
+        crate::MENU_DELETE => (5, get(Action::ExplorerDelete).display()),
+        crate::MENU_PROPERTIES => (6, get(Action::ExplorerProperties).display()),
+        _ => return item(m, id as usize, glyph, label, false),
+    };
+    access_item(m, id as usize, glyph, label, access_keys(winrust_common::lang())[index], &hint, ptr::null_mut());
 }
 
 /// An item with a picture of its own (a 32-bit bitmap, e.g. a program's icon) in the place of the glyph. The caller deletes the bitmap
@@ -179,7 +222,7 @@ pub unsafe fn init_shell_popup(m: HMENU) {
                 crate::MENU_CALC_SIZE => "\u{E9D9}",
                 _ => "",
             },
-            checked: false, shell: true, default: mi.fState & MFS_DEFAULT != 0,
+            checked: false, access: None, shell: true, default: mi.fState & MFS_DEFAULT != 0,
             bitmap: mi.hbmpItem,
             checkmarks: [mi.hbmpUnchecked, mi.hbmpChecked],
             sep, sub: !mi.hSubMenu.is_null(),
@@ -235,7 +278,8 @@ pub unsafe fn menu_char(m: HMENU, pressed: u16) -> Option<LRESULT> {
         if mi.fState & MFS_HILITE != 0 { hi = Some(pos); }
         if mi.fState & MFS_DISABLED != 0 { continue; }
         let Some(e) = ours(ODT_MENU, mi.dwItemData) else { continue };
-        if e.shell && accelerator(parts(e).0).and_then(|c| char::from_u32(c as u32)).and_then(|c| c.to_lowercase().next()) == Some(key) {
+        let mnemonic = if e.shell { accelerator(parts(e).0) } else { e.access.map(u16::from) };
+        if mnemonic.and_then(|c| char::from_u32(c as u32)).and_then(|c| c.to_lowercase().next()) == Some(key) {
             hits.push(pos);
         }
     }
@@ -512,6 +556,42 @@ mod tests {
             assert_eq!(GetMenuItemCount(sub), 3);
             assert_ne!(GetMenuItemInfoW(sub, 1, 1, &mut item), 0);
             assert_eq!((item.wID, item.fType, item.dwItemData), (21, MFT_STRING, 0));
+        }
+    }
+}
+
+#[cfg(test)]
+mod access_tests {
+    use super::*;
+
+    #[test]
+    fn item_and_background_keys_are_unique_in_each_language() {
+        use winrust_common::Lang::*;
+        for lang in [En, Ru, Ja, Pt, Zh, ZhTw, Cs, Es, De, Fr, Tr, Ko, Uk] {
+            let keys = access_keys(lang);
+            for group in [&keys[..7], &keys[6..]] {
+                for (i, key) in group.iter().enumerate() {
+                    assert!(key.is_ascii_uppercase() && !group[..i].contains(key));
+                }
+            }
+        }
+        assert_eq!(access_keys(ZhTw), *b"OTCAMDRPWA");
+    }
+
+    #[test]
+    fn only_opted_in_rows_can_execute() {
+        unsafe {
+            let m = CreatePopupMenu();
+            item(m, 21, "", "A&B", false);
+            access_item(m, 22, "", "Copy", b'C', "Ctrl+C", ptr::null_mut());
+            item_off(m, 23, "", "Paste (P)");
+            assert_eq!(menu_char(m, 'c' as u16), Some((1 | MNC_EXECUTE << 16) as LRESULT));
+            assert_eq!(menu_char(m, 'B' as u16), None);
+            assert_eq!(menu_char(m, 'p' as u16), None);
+            EnableMenuItem(m, 22, MF_BYCOMMAND | MF_GRAYED);
+            assert_eq!(menu_char(m, 'C' as u16), None);
+            DestroyMenu(m);
+            ITEMS.with_borrow_mut(|v| v.clear());
         }
     }
 }

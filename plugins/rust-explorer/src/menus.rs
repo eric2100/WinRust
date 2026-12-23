@@ -192,7 +192,7 @@ pub(super) fn quick_menu(h: HWND, paths: &[PathBuf], extra: &[(u32, &str)], at: 
     let single = paths.len() == 1;
     unsafe {
         let m = CreatePopupMenu();
-        let add = |id: u32, glyph: &'static str, label: &str| menu::item(m, id as usize, glyph, label, false);
+        let add = |id: u32, glyph: &'static str, label: &str| menu::file_item(m, id, glyph, label);
         let reuse = |id: u32, glyph: &'static str| if let Some(&(_, label)) = extra.iter().find(|e| e.0 == id) { add(id, glyph, label) };
         if single || paths.iter().all(|p| p.is_file()) {
             add(MENU_OPEN, "\u{E8E5}", open_label());
@@ -385,7 +385,7 @@ fn quick_nav_menu(h: HWND, path: &Path, pinned: bool, onedrive: Option<(u32, &st
     let real = path.is_absolute(); // no This PC / Recycle Bin: those have no folder of their own
     unsafe {
         let m = CreatePopupMenu();
-        let add = |id: u32, glyph: &'static str, label: &str| menu::item(m, id as usize, glyph, label, false);
+        let add = |id: u32, glyph: &'static str, label: &str| menu::file_item(m, id, glyph, label);
         add(MENU_OPEN, "\u{E8E5}", open_label());
         if real && !desk() { add(MENU_OPEN_TAB, "\u{E8A9}", open_tab_label()); }
         if pinned { add(MENU_PIN, "\u{E718}", pins::Action::Unpin.label()); }

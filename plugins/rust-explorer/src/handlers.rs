@@ -541,6 +541,13 @@ pub(super) fn allow_fullscreen_key(in_text_input: bool, mods: u32, vk: u32) -> b
         || matches!(vk, 0x70..=0x87)
 }
 
+pub(super) fn select_all(list: HWND) {
+    let mut it: LVITEMW = unsafe { std::mem::zeroed() };
+    it.stateMask = LVIS_SELECTED;
+    it.state = LVIS_SELECTED;
+    put(list, LVM_SETITEMSTATE, usize::MAX, &it as *const _ as isize);
+}
+
 /// Resolves a key press in the file list to a configurable Explorer action (or legacy Ctrl+N / F3 / F4 / Alt+D fallback).
 fn resolve_explorer_shortcut(table: &winrust_common::shortcuts::Table, vk: u32, mods: u32, is_desk: bool, is_this_pc: bool) -> Option<winrust_common::shortcuts::Action> {
     use winrust_common::shortcuts::{ALL, Action, Tool, MOD_ALT, MOD_CONTROL};
@@ -705,10 +712,7 @@ pub(super) unsafe fn handle_list_key(h: HWND, vk: u32, mods: u32) -> bool {
                 return true;
             }
             0x41 => {
-                let mut it: LVITEMW = unsafe { std::mem::zeroed() };
-                it.stateMask = LVIS_SELECTED;
-                it.state = LVIS_SELECTED;
-                put(list, LVM_SETITEMSTATE, usize::MAX, &it as *const _ as isize);
+                select_all(list);
                 return true;
             }
             0x56 if !this_pc(&dir) => {

@@ -224,9 +224,12 @@ pub(super) unsafe fn bg_menu(h: HWND, at: Option<POINT>) {
     let paste_lbl = t!("Вставить", "Paste", ja: "貼り付け", pt: "Colar", zh: "粘贴", es: "Pegar", de: "Einfügen", fr: "Coller", tr: "Yapıştır", tw: "貼上", uk: "Вставити");
     let new = CreatePopupMenu();
     let choices = newfile::populate(new);
-    menu::submenu(m, "\u{E710}", new_label(), new);
+    let keys = menu::access_keys(winrust_common::lang());
+    menu::access_item(m, 0, "\u{E710}", new_label(), keys[8], "", new);
+    let all = t!("Выделить всё", "Select all", ja: "すべて選択", pt: "Selecionar tudo", zh: "全选", tw: "全選", ko: "모두 선택", es: "Seleccionar todo", de: "Alles auswählen", fr: "Tout sélectionner", cs: "Vybrat vše", tr: "Tümünü seç", uk: "Вибрати все");
+    menu::access_item(m, 49, "\u{E8B3}", all, keys[9], "Ctrl+A", std::ptr::null_mut());
     // Nothing usable on the clipboard: omit the paste rows instead of leaving dead grey entries at the top.
-    if sh::can_paste() { menu::item(m, 3, "\u{E77F}", paste_lbl, false); }
+    if sh::can_paste() { menu::access_item(m, 3, "\u{E77F}", paste_lbl, keys[7], "Ctrl+V", std::ptr::null_mut()); }
     // Explorer's "Paste shortcut": a .lnk to each copied file or folder, right under Paste
     if sh::can_paste_link() && !in_zip() { menu::item(m, 48, "\u{E71B}", paste_shortcut_label(), false); }
     if console_dir(&cur_dir()) {
@@ -273,7 +276,7 @@ pub(super) unsafe fn bg_menu(h: HWND, at: Option<POINT>) {
         }
         menu::item(m, 4, "\u{E72C}", t!("Обновить", "Refresh", ja: "最新の情報に更新", pt: "Atualizar", zh: "刷新", es: "Actualizar", de: "Aktualisieren", fr: "Actualiser", tr: "Yenile", tw: "重新整理", uk: "Оновити"), false);
         if disk.is_some() { menu::item(m, 6, "\u{EDA2}", t!("Занятое место (WinRust Disk)", "Disk usage (WinRust Disk)", ja: "ディスク使用量 (WinRust Disk)", pt: "Uso do disco (WinRust Disk)", zh: "磁盘占用（WinRust Disk）", es: "Uso del disco (WinRust Disk)", de: "Speicherbelegung (WinRust Disk)", fr: "Utilisation du disque (WinRust Disk)", tr: "Disk kullanımı (WinRust Disk)", tw: "磁碟使用量（WinRust Disk）", uk: "Зайняте місце (WinRust Disk)"), false); }
-        menu::item(m, 5, "\u{E946}", t!("Свойства", "Properties", ja: "プロパティ", pt: "Propriedades", zh: "属性", es: "Propiedades", de: "Eigenschaften", fr: "Propriétés", tr: "Özellikler", tw: "內容", uk: "Властивості"), false);
+        menu::access_item(m, 5, "\u{E946}", t!("Свойства", "Properties", ja: "プロパティ", pt: "Propriedades", zh: "属性", es: "Propiedades", de: "Eigenschaften", fr: "Propriétés", tr: "Özellikler", tw: "內容", uk: "Властивості"), keys[6], "", std::ptr::null_mut());
     } else {
         let sort = CreatePopupMenu();
         menu::item(sort, 8, "\u{E8D2}", t!("Упорядочить значки по имени", "Sort icons by name", ja: "名前順にアイコンを並べ替え", pt: "Classificar ícones por nome", zh: "按名称排列图标", es: "Ordenar íconos por nombre", de: "Symbole nach Name sortieren", fr: "Trier les icônes par nom", tr: "Simgeleri ada göre sırala", tw: "依名稱排列圖示", uk: "Упорядкувати значки за назвою"), false);
@@ -299,7 +302,7 @@ pub(super) unsafe fn bg_menu(h: HWND, at: Option<POINT>) {
         menu::sep(m);
         menu::item(m, 4, "\u{E72C}", t!("Обновить", "Refresh", ja: "最新の情報に更新", pt: "Atualizar", zh: "刷新", es: "Actualizar", de: "Aktualisieren", fr: "Actualiser", tr: "Yenile", tw: "重新整理", uk: "Оновити"), false);
         if disk.is_some() { menu::item(m, 6, "\u{EDA2}", t!("Занятое место (WinRust Disk)", "Disk usage (WinRust Disk)", ja: "ディスク使用量 (WinRust Disk)", pt: "Uso do disco (WinRust Disk)", zh: "磁盘占用（WinRust Disk）", es: "Uso del disco (WinRust Disk)", de: "Speicherbelegung (WinRust Disk)", fr: "Utilisation du disque (WinRust Disk)", tr: "Disk kullanımı (WinRust Disk)", tw: "磁碟使用量（WinRust Disk）", uk: "Зайняте місце (WinRust Disk)"), false); }
-        menu::item(m, 5, "\u{E946}", t!("Свойства", "Properties", ja: "プロパティ", pt: "Propriedades", zh: "属性", es: "Propiedades", de: "Eigenschaften", fr: "Propriétés", tr: "Özellikler", tw: "內容", uk: "Властивості"), false);
+        menu::access_item(m, 5, "\u{E946}", t!("Свойства", "Properties", ja: "プロパティ", pt: "Propriedades", zh: "属性", es: "Propiedades", de: "Eigenschaften", fr: "Propriétés", tr: "Özellikler", tw: "內容", uk: "Властивості"), keys[6], "", std::ptr::null_mut());
         menu::sep(m);
         menu::item(m, 35, "\u{E7F4}", t!("Параметры экрана", "Display settings", ja: "ディスプレイ設定", pt: "Configurações de exibição", zh: "显示设置", es: "Configuración de pantalla", de: "Anzeigeeinstellungen", fr: "Paramètres d’affichage", tr: "Ekran ayarları", tw: "顯示設定", uk: "Параметри екрана"), false);
         menu::item(m, 36, "\u{E771}", t!("Персонализация", "Personalize", ja: "個人用設定", pt: "Personalizar", zh: "个性化", es: "Personalizar", de: "Anpassen", fr: "Personnaliser", tr: "Kişiselleştir", tw: "個人化", uk: "Персоналізація"), false);
@@ -350,6 +353,10 @@ pub(super) unsafe fn bg_menu(h: HWND, at: Option<POINT>) {
         6 => { // wiztree takes the drive letter and asks for admin rights itself
             let drive: String = dir.to_string_lossy().chars().take(2).collect();
             if let Some(exe) = disk { let _ = std::process::Command::new(exe).arg(drive).spawn(); }
+        }
+        49 => {
+            super::handlers::select_all(ST.with_borrow(|st| st.list));
+            return;
         }
         3 => paste(h, &dir),
         48 => {

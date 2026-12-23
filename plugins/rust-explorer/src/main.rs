@@ -489,6 +489,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             WM_MENUCHAR if menu::themed_shell_active() => sh::menu_msg(m, wp, lp).filter(|&r| r != 0)
                 .or_else(|| menu::menu_char(lp as HMENU, wp as u16))
                 .unwrap_or_else(|| DefWindowProcW(h, m, wp, lp)),
+            WM_MENUCHAR => menu::menu_char(lp as HMENU, wp as u16)
+                .unwrap_or_else(|| DefWindowProcW(h, m, wp, lp)),
             WM_DRAWITEM | WM_MEASUREITEM => sh::menu_msg(m, wp, lp)
                 .unwrap_or_else(|| DefWindowProcW(h, m, wp, lp)),
             WM_NOTIFY => on_notify(h, lp),
