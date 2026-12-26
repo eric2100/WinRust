@@ -44,7 +44,8 @@ pub(super) unsafe fn replace_dc_bitmap(dc: HDC, old: HBITMAP, next: HBITMAP) -> 
 pub(super) unsafe fn bg_layer(wdc: HDC, cr: RECT) -> HDC {
     let h = cr.bottom;
     let p = pal();
-    let key = key_of((cr.right, h, vert(), at_top(), i18n::style::side() == i18n::style::Side::Left, style().light(), format!("{:?}", style()), [p.bg, p.text, p.line, p.accent], SCALE.get().to_bits()));
+    let flat = crate::opt(Opt::FlatBar) != 0;
+    let key = key_of((cr.right, h, vert(), at_top(), i18n::style::side() == i18n::style::Side::Left, style().light(), format!("{:?}", style()), [p.bg, p.text, p.line, p.accent], SCALE.get().to_bits(), flat));
     let (mut dc, mut bmp, k) = BG.get();
     if k == key && !dc.is_null() {
         return dc;
@@ -62,38 +63,23 @@ pub(super) unsafe fn bg_layer(wdc: HDC, cr: RECT) -> HDC {
         fill(dc, cr, 0, 0);
         return dc;
     }
+    if style() == i18n::style::Style::Win98 {
+        // flat button face with the white highlight on the side that faces the windows
+        fill(dc, cr, p.bg, 0);
+        let edge = if at_top() { h - sc(2) } else { sc(1) };
+        if !vert() { fill(dc, RECT { left: 0, top: edge, right: cr.right, bottom: edge + sc(1) }, rgb(255, 255, 255), 0); }
+        return dc;
+    }
     if win7() {
         aero_layer(dc, cr);
         return dc;
     }
-    // frosted-glass look: a hairline on top, a faint light catch under it, then the panel colour fading in
-    let lit = mix(pal().bg, pal().text, 0.045);
-    if vert() {
-        fill(dc, cr, pal().bg, 0);
-    } else {
-        for y in 0..h {
-            fill(dc, RECT { left: 0, top: y, right: cr.right, bottom: y + 1 }, mix(lit, pal().bg, (y as f32 / sc(18) as f32).min(1.0)), 0);
-        }
-    }
-    winrust_common::style::backdrop(dc, cr, sc(100) as f32 / 100.0);
-    if vert() {
-        // the hairline faces the windows
-        let x = if i18n::style::side() == i18n::style::Side::Left { cr.right - 1 } else { 0 };
-        fill(dc, RECT { left: x, top: 0, right: x + 1, bottom: h }, pal().line, 0);
-    }
-    let edge = if at_top() { h - 1 } else { 0 }; // the hairline faces the windows
-    if !vert() {
-        fill(dc, RECT { left: 0, top: edge, right: cr.right, bottom: edge + 1 }, pal().line, 0);
-    }
-    if !at_top() && !vert() {
-        fill(dc, RECT { left: 0, top: 1, right: cr.right, bottom: 2 }, mix(pal().bg, pal().text, 0.08), 0);
-    }
+    super::frosted::frosted_layer(dc, cr, flat);
     dc
 }
 
-/// The Windows 7 style's bar background: a sleek dark surface (near-black, a faint vertical gradient, a thin light
-/// catch along the top edge and the hairline facing the windows). The bar is opaque over the desktop; this is the
-/// painted look.
+/// The Windows 7 style's bar background: Aero glass (a bright upper half with a sharp break to a deeper lower half,
+/// and the hairline facing the windows). The bar is opaque over the desktop; this is the painted look.
 pub(crate) unsafe fn aero_layer(dc: HDC, cr: RECT) {
     let p = pal();
     let h = cr.bottom;
@@ -113,15 +99,27 @@ pub(crate) unsafe fn aero_layer(dc: HDC, cr: RECT) {
         fill(dc, RECT { left: catch, top: 0, right: catch + 1, bottom: h }, mix(p.bg, p.text, 0.07), 0);
         return;
     }
-    // top a touch darker than the bottom
-    let top = mix(p.bg, 0, 0.12);
-    let bottom = mix(p.bg, p.text, 0.04);
+    // Sakura and Lagoon: the colour runs along the bar from the first glow to the second, with a bright edge to the windows
+    if let Some([a, b, _]) = i18n::style::style().glows() {
+        let step = sc(3).max(1);
+        for x in (0..cr.right).step_by(step as usize) {
+            let t = x as f32 / cr.right.max(1) as f32;
+            fill(dc, RECT { left: x, top: 0, right: x + step, bottom: h }, mix(p.bg, mix(a, b, t), 0.22), 0);
+        }
+        let edge = if at_top() { h - 2 } else { 0 };
+        fill(dc, RECT { left: 0, top: edge, right: cr.right, bottom: edge + 2 }, mix(p.bg, p.accent, 0.75), 0);
+        return;
+    }
+    let half = (h / 2).max(1);
     for y in 0..h {
-        let c = if h > 1 { mix(top, bottom, y as f32 / (h - 1) as f32) } else { bottom };
+        let c = if y < half {
+            mix(p.bg, p.text, 0.30 - 0.18 * y as f32 / half as f32)
+        } else {
+            let t = (y - half) as f32 / (h - half).max(1) as f32;
+            mix(mix(p.bg, 0, 0.22), mix(p.bg, p.text, 0.06), t * t)
+        };
         fill(dc, RECT { left: 0, top: y, right: cr.right, bottom: y + 1 }, c, 0);
     }
-    // the light catch under the top edge
-    fill(dc, RECT { left: 0, top: 0, right: cr.right, bottom: (h / 6).max(1) }, mix(p.bg, p.text, 0.025), 0);
     // the hairline faces the windows
     let edge = if at_top() { h - 1 } else { 0 };
     fill(dc, RECT { left: 0, top: edge, right: cr.right, bottom: edge + 1 }, mix(p.line, p.text, 0.10), 0);
@@ -243,14 +241,16 @@ pub(crate) fn composite_pixel(bg: u32, fg: u32, a: u8) -> u32 {
     (out << 24) | ch(16) | ch(8) | ch(0)
 }
 
-/// Puts the back buffer on screen: a plain copy, or with per-pixel alpha `alpha` of 255 for the background.
-pub(crate) unsafe fn present(hwnd: HWND, wdc: HDC, dc: HDC, bits: *mut u32, bg: &[u32], cr: RECT, alpha: u8) -> bool {
-    if bits.is_null() {
+/// Puts the back buffer on screen (plain copy or per-pixel `alpha`); `dim_amount > 0` darkens DIB pixels in place.
+pub(crate) unsafe fn present(hwnd: HWND, wdc: HDC, dc: HDC, bits: *mut u32, bg: &[u32], cr: RECT, alpha: u8, per_pixel: bool, dim_amount: u8) -> bool {
+    if !per_pixel || bits.is_null() {
+        if dim_amount > 0 && !bits.is_null() && cr.right > 0 && cr.bottom > 0 { GdiFlush(); crate::dim::darken_pixels(std::slice::from_raw_parts_mut(bits, (cr.right * cr.bottom) as usize), dim_amount); }
         return BitBlt(wdc, 0, 0, cr.right, cr.bottom, dc, 0, 0, SRCCOPY) != 0;
     }
     GdiFlush();
     let px = std::slice::from_raw_parts_mut(bits, bg.len());
     px.iter_mut().zip(bg).for_each(|(p, &b)| *p = composite_pixel(b, *p, alpha));
+    if dim_amount > 0 { crate::dim::darken_pixels(px, dim_amount); }
     let size = SIZE { cx: cr.right, cy: cr.bottom };
     let from = POINT { x: 0, y: 0 };
     let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };

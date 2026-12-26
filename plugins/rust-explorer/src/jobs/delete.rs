@@ -1,27 +1,28 @@
 use super::*;
 use super::copy::{remove_entry};
 use super::volume::{io_threads};
-use super::walk::{JobError, JobProduct, begin, complete, spawn, walk_in};
-use std::{fs, path::{Path, PathBuf}, sync::{Arc, Mutex, atomic::{AtomicU64, Ordering::Relaxed}}};
+use super::walk::{JobError, JobProduct, begin, complete, outermost, spawn, walk_in};
+use std::{path::{Path, PathBuf}, sync::{Arc, Mutex, atomic::{AtomicU64, Ordering::Relaxed}}};
 use winrust_common::{t, tf};
 use crate::undo::UndoAction;
 
 /// Deletes files and folders on the background thread instead of blocking the UI on a huge tree. Files are removed
-/// on several threads (big ones first), then the empty folders are removed deepest-first. Folder links are removed
+/// on several threads, then the empty folders are removed deepest-first. Folder links are removed
 /// as links, never followed. Used for permanent deletes of large trees.
 pub fn delete(h: isize, from: Vec<PathBuf>) -> bool {
-    let what = t!("Удаление", "Deleting", ja: "削除中", pt: "Excluindo", zh: "正在删除", es: "Eliminando", de: "Löschen", fr: "Suppression", tr: "Siliniyor", tw: "正在刪除", uk: "Видалення").to_string();
+    let what = t!("Удаление", "Deleting", ar: "جارٍ الحذف", ja: "削除中", pt: "Excluindo", zh: "正在删除", es: "Eliminando", de: "Löschen", fr: "Suppression", tr: "Siliniyor", tw: "正在刪除", uk: "Видалення").to_string();
     spawn(h, what, move |p| {
+        let from = outermost(&from); // else what is inside a chosen folder is listed twice and reported as not deleted
         let mut entries = vec![];
         for src in &from {
             if !p.wait() { return Ok(JobProduct::Invalidate); }
             walk_in(src, PathBuf::new(), &mut entries, Some(&p.cancel), true).map_err(|e| JobError { message: format!("{}: {e}", src.display()), invalidate_undo: false })?;
             if p.cancelled() { return Ok(JobProduct::Invalidate); } // nothing was removed yet
         }
-        let files: Vec<PathBuf> = entries.iter().filter(|e| e.2.is_some()).map(|e| e.0.clone()).collect();
+        let files: Vec<(PathBuf, u64)> = entries.iter().filter_map(|e| e.2.map(|size| (e.0.clone(), size))).collect();
         let folders: Vec<PathBuf> = entries.iter().filter(|e| e.2.is_none()).map(|e| e.0.clone()).collect();
         p.total_files.store(files.len() as u64, Relaxed);
-        p.total_bytes.store(files.iter().filter_map(|p| fs::symlink_metadata(p).ok().map(|m| m.len())).sum(), Relaxed);
+        p.total_bytes.store(files.iter().map(|f| f.1).fold(0u64, u64::saturating_add), Relaxed);
         let threads = io_threads(&from, None);
         let next = AtomicU64::new(0);
         let errors: Mutex<Vec<String>> = Mutex::new(vec![]);
@@ -31,18 +32,17 @@ pub fn delete(h: isize, from: Vec<PathBuf>) -> bool {
                 s.spawn(|| {
                     background_io();
                     while p.wait() {
-                        let Some(path) = files.get(next.fetch_add(1, Relaxed) as usize) else { break; };
+                        let Some((path, len)) = files.get(next.fetch_add(1, Relaxed) as usize) else { break; };
                         if !p.wait() { break; }
                         p.set_current(path);
-                        let len = fs::symlink_metadata(path).ok().map(|m| m.len()).unwrap_or(0);
                         match p.run_item(path, || remove_entry(path, false)) {
                             Ok(true) => {
-                                p.bytes.fetch_add(len, Relaxed);
+                                p.bytes.fetch_add(*len, Relaxed);
                                 p.files.fetch_add(1, Relaxed);
                             }
                             Ok(false) => {
                                 keep.lock().unwrap_or_else(|e| e.into_inner()).extend(path.ancestors().skip(1).map(Path::to_owned));
-                                p.total_bytes.fetch_sub(len, Relaxed);
+                                p.total_bytes.fetch_sub(*len, Relaxed);
                                 p.total_files.fetch_sub(1, Relaxed);
                             }
                             Err(e) => errors.lock().unwrap_or_else(|e| e.into_inner()).push(format!("{}: {e}", path.display())),
@@ -72,14 +72,14 @@ pub fn delete(h: isize, from: Vec<PathBuf>) -> bool {
         }
         let errors = errors.into_inner().unwrap_or_else(|e| e.into_inner());
         if !errors.is_empty() {
-            return Err(JobError { message: tf!("Не удалено: {}", "Could not delete: {}", ja: "削除できませんでした: {}", pt: "Não foi possível excluir: {}", zh: "无法删除：{}", es: "No se pudo eliminar: {}", de: "Konnte nicht löschen: {}", fr: "Impossible de supprimer : {}", tr: "Silinemedi: {}", tw: "無法刪除：{}", uk: "Не видалено: {}", errors[..errors.len().min(5)].join("\n")), invalidate_undo: true });
+            return Err(JobError { message: tf!("Не удалено: {}", "Could not delete: {}", ar: "تعذر الحذف: {}", ja: "削除できませんでした: {}", pt: "Não foi possível excluir: {}", zh: "无法删除：{}", es: "No se pudo eliminar: {}", de: "Konnte nicht löschen: {}", fr: "Impossible de supprimer : {}", tr: "Silinemedi: {}", tw: "無法刪除：{}", uk: "Не видалено: {}", errors[..errors.len().min(5)].join("\n")), invalidate_undo: true });
         }
         Ok(JobProduct::Invalidate)
     })
 }
 
 fn recycle_title() -> String {
-    t!("Удаление в корзину", "Deleting to the Recycle Bin", ja: "ごみ箱へ削除中", pt: "Excluindo para a Lixeira", zh: "正在删除到回收站", cs: "Přesouvání do koše", es: "Eliminando a la Papelera de reciclaje", de: "In den Papierkorb löschen", fr: "Suppression vers la Corbeille", tr: "Geri Dönüşüm Kutusuna siliniyor", tw: "正在刪除至資源回收筒", ko: "휴지통으로 이동 중", uk: "Видалення до Кошика").to_string()
+    t!("Удаление в корзину", "Deleting to the Recycle Bin", ar: "جارٍ الحذف إلى سلة المحذوفات", ja: "ごみ箱へ削除中", pt: "Excluindo para a Lixeira", zh: "正在删除到回收站", cs: "Přesouvání do koše", es: "Eliminando a la Papelera de reciclaje", de: "In den Papierkorb löschen", fr: "Suppression vers la Corbeille", tr: "Geri Dönüşüm Kutusuna siliniyor", tw: "正在刪除至資源回收筒", ko: "휴지통으로 이동 중", uk: "Видалення до Кошика").to_string()
 }
 
 pub(crate) struct Recycled {
@@ -96,17 +96,18 @@ impl Recycled {
 
 // Retry only the failed input, retaining the actual bin entries even on a later
 // cancellation. A skipped item is not a successful MOVE for an OLE drag source.
-fn recycle_queue(h: isize, from: &[PathBuf], p: &Arc<Progress>) -> Recycled {
+fn recycle_queue(h: isize, from: &[PathBuf], asked: bool, p: &Arc<Progress>) -> Recycled {
     crate::sh::init();
-    recycle_with(from, p, |src| crate::sh::delete_recycle(h as *mut _, src, p.clone()))
+    recycle_with(from, p, |src| crate::sh::delete_recycle(h as *mut _, src, asked, p.clone()))
 }
 
 pub(super) fn recycle_with(from: &[PathBuf], p: &Progress, mut delete: impl FnMut(&PathBuf) -> crate::sh::DeleteResult) -> Recycled {
     use crate::sh::Outcome;
+    let from = outermost(from); // the shell no longer finds an item that went with its folder, and that would end the queue
     p.total_files.store(from.len() as u64, Relaxed);
     let mut result = Recycled::empty(Outcome::Done);
     let mut missing = Vec::new();
-    'queue: for src in from {
+    'queue: for src in &from {
         p.set_current(src);
         loop {
             if !p.wait() { break 'queue; }
@@ -141,12 +142,14 @@ pub(super) fn recycle_with(from: &[PathBuf], p: &Progress, mut delete: impl FnMu
     result
 }
 
-pub fn recycle_delete(h: isize, from: Vec<PathBuf>) -> bool {
+/// `asked`: the user has agreed to this in our own box (`ask_delete`).
+pub fn recycle_delete(h: isize, from: Vec<PathBuf>, asked: bool) -> bool {
     spawn(h, recycle_title(), move |p| {
-        let r = recycle_queue(h, &from, p);
+        foreground_io(); // the shell moves the files: nothing here to hold back, and the dialog must not wait for an idle CPU
+        let r = recycle_queue(h, &from, asked, p);
         let changed = !r.deleted.is_empty() || matches!(r.outcome, crate::sh::Outcome::Done);
         match (r.fresh.is_empty(), r.outcome) {
-            (false, crate::sh::Outcome::Failed(e)) => Ok(JobProduct::Partial(UndoAction::Recycle(r.fresh), e)),
+            (false, crate::sh::Outcome::Failed(e)) => Ok(JobProduct::Partial(UndoAction::Recycle(r.fresh), e, false)),
             (false, _) => Ok(JobProduct::Undo(UndoAction::Recycle(r.fresh))),
             (true, crate::sh::Outcome::Failed(message)) => Err(JobError { message, invalidate_undo: changed }),
             (true, _) if changed => Ok(JobProduct::Invalidate),
@@ -155,10 +158,10 @@ pub fn recycle_delete(h: isize, from: Vec<PathBuf>) -> bool {
     })
 }
 
-pub(crate) fn recycle_modal(h: isize, from: &[PathBuf]) -> Recycled {
+pub(crate) fn recycle_modal(h: isize, from: &[PathBuf], asked: bool) -> Recycled {
     let Some(p) = begin(h, recycle_title()) else { return Recycled::empty(crate::sh::Outcome::Cancelled) };
     let result = std::thread::scope(|s| {
-        let worker = s.spawn(|| recycle_queue(h, from, &p));
+        let worker = s.spawn(|| recycle_queue(h, from, asked, &p));
         crate::progress::wait_for_result(|| worker.is_finished());
         worker.join().unwrap()
     });

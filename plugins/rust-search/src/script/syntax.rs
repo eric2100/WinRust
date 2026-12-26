@@ -2,6 +2,11 @@
 
 const BLOCKS: &[&str] = &["hotkey", "command", "every", "at", "on", "widget", "search", "expand"];
 
+const MAX_BLOCK_DEPTH: usize = 64;
+
+/// A line that ends in one of these words is not a whole statement yet.
+const UNFINISHED: &[&str] = &["let", "const", "if", "else", "switch", "for", "in", "while", "until"];
+
 /// Rewrites the block statements into Rhai calls, keeping every newline (so errors point at the right line):
 ///
 ///   hotkey "Win+D" { ... }        →  hotkey("Win+D", || { ... });
@@ -12,32 +17,35 @@ const BLOCKS: &[&str] = &["hotkey", "command", "every", "at", "on", "widget", "s
 ///
 /// The plain call form keeps working: a keyword followed by `(` is left alone. Line ends get the `;` Rhai wants between
 /// statements (`semicolons`), so a block reads like a list of commands.
-pub fn pre(src: &str) -> String {
-    rewrite(&semicolons(src))
+pub fn pre(src: &str) -> Result<String, String> {
+    rewrite(&semicolons(src), 0)
 }
 
-/// Puts `;` at the end of a line that finishes a statement: it ends in a name, a number, `)`, `]` or a string, it is
-/// not inside ( ) or [ ], and the next line does not carry on (`.x`, an operator, `else`, `{` ...).
+/// Puts `;` at the end of a line that finishes a statement: it ends in a name, a number, `)`, `]` or a string (a comment
+/// may follow), it is not directly inside ( ) or [ ], and it does not carry on: the next line starts with `.x`, an operator, `else`,
+/// `{` ..., or this one ends in a word like `else` or `in`.
 fn semicolons(src: &str) -> String {
     let c: Vec<char> = src.chars().collect();
     let mut out = String::with_capacity(src.len() + 32);
-    let (mut i, mut depth, mut last) = (0, 0i32, ' ');
+    let mut open = vec![]; // the brackets around this place, the innermost last
+    let (mut i, mut last, mut end_of_last) = (0, ' ', 0); // the last character outside blanks and comments, its end in `out`
     while i < c.len() {
         if let Some(end) = skip_literal(&c, i) {
             out.extend(&c[i..end]);
             if c[i] != '/' {
                 last = '"';
+                end_of_last = out.len();
             }
             i = end;
             continue;
         }
         let ch = c[i];
         match ch {
-            '(' | '[' => depth += 1,
-            ')' | ']' => depth -= 1,
+            '(' | '[' | '{' => open.push(ch),
+            ')' | ']' | '}' => _ = open.pop(),
             _ => {}
         }
-        if ch == '\n' && depth <= 0 && (last.is_alphanumeric() || matches!(last, '_' | ')' | ']' | '"')) {
+        if ch == '\n' && matches!(open.last(), None | Some('{')) && (last.is_alphanumeric() || matches!(last, '_' | ')' | ']' | '"')) {
             // the next thing that is not blank or a comment
             let mut k = i + 1;
             loop {
@@ -48,21 +56,28 @@ fn semicolons(src: &str) -> String {
                 }
             }
             let rest: String = c[k..c.len().min(k + 5)].iter().collect();
-            let goes_on = k >= c.len() || ".)]}{,+-*/%=<>&|?:".contains(c[k]) || (rest.starts_with("else") && !rest[4..].starts_with(|x: char| x.is_alphanumeric() || x == '_'));
+            let in_word = |x: char| x.is_alphanumeric() || x == '_';
+            let goes_on = k >= c.len()
+                || ".)]}{,+-*/%=<>&|?:^".contains(c[k])
+                || rest.starts_with("!=")
+                || ["else", "in", "!in"].iter().any(|w| rest.strip_prefix(w).is_some_and(|r| !r.starts_with(in_word)))
+                || out[..end_of_last].rsplit(|x| !in_word(x)).next().is_some_and(|w| UNFINISHED.contains(&w));
             if !goes_on {
-                out.push(';');
+                out.insert(end_of_last, ';');
+                last = ';';
             }
         }
+        out.push(ch);
         if !ch.is_whitespace() {
             last = ch;
+            end_of_last = out.len();
         }
-        out.push(ch);
         i += 1;
     }
     out
 }
 
-fn rewrite(src: &str) -> String {
+fn rewrite(src: &str, depth: usize) -> Result<String, String> {
     let c: Vec<char> = src.chars().collect();
     let mut out = String::with_capacity(src.len() + 64);
     let mut i = 0;
@@ -87,7 +102,7 @@ fn rewrite(src: &str) -> String {
             }
             let word: String = c[i..j].iter().collect();
             if stmt_start && BLOCKS.contains(&word.as_str()) {
-                if let Some((text, next)) = block(&c, &word, j) {
+                if let Some((text, next)) = block(&c, &word, j, depth)? {
                     out.push_str(&text);
                     i = next;
                     stmt_start = true;
@@ -103,7 +118,7 @@ fn rewrite(src: &str) -> String {
         stmt_start = matches!(ch, ';' | '{' | '}');
         i += 1;
     }
-    out
+    Ok(out)
 }
 
 /// End of a string, character or comment starting at `i`, if one does.
@@ -175,8 +190,8 @@ fn ident(c: &[char], i: usize) -> Option<(String, usize)> {
     (j > i && !c[i].is_ascii_digit()).then(|| (c[i..j].iter().collect(), j))
 }
 
-/// One block statement from just after its keyword at `j`: (the rewritten text, where to go on).
-fn block(c: &[char], kw: &str, j: usize) -> Option<(String, usize)> {
+/// Parses one block statement header from just after its keyword at `j`.
+fn block_head(c: &[char], kw: &str, j: usize) -> Option<(usize, usize, String, String, String)> {
     let h = skip_ws(c, j);
     if h >= c.len() || matches!(c[h], '(' | '=' | '.' | ';' | ',' | ')') {
         return None; // a call or a variable: not ours
@@ -232,10 +247,21 @@ fn block(c: &[char], kw: &str, j: usize) -> Option<(String, usize)> {
     if args.trim().is_empty() && kw != "search" {
         return None;
     }
-    let body = rewrite(&c[open + 1..close].iter().collect::<String>());
-    let sep = if args.is_empty() { String::new() } else { format!("{args}, ") };
     // the head's own newlines go after the call's opening, so the block's lines keep their numbers
     let nl: String = head.chars().filter(|&x| x == '\n').collect();
-    Some((format!("{kw}({sep}|{param}| {{{nl}{body}}});"), close + 1))
+    Some((open, close, args, param, nl))
+}
+
+/// One block statement from just after its keyword at `j`: (the rewritten text, where to go on).
+fn block(c: &[char], kw: &str, j: usize, depth: usize) -> Result<Option<(String, usize)>, String> {
+    let Some((open, close, args, param, nl)) = block_head(c, kw, j) else {
+        return Ok(None);
+    };
+    if depth >= MAX_BLOCK_DEPTH {
+        return Err("block nesting too deep".into());
+    }
+    let body = rewrite(&c[open + 1..close].iter().collect::<String>(), depth + 1)?;
+    let sep = if args.is_empty() { String::new() } else { format!("{args}, ") };
+    Ok(Some((format!("{kw}({sep}|{param}| {{{nl}{body}}});"), close + 1)))
 }
 

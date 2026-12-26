@@ -2,6 +2,24 @@
 
 use super::*;
 
+/// Opens the menu of a power button of Start over the click at `at`: beside the bar of the monitor Start is on.
+unsafe fn power_menu_at(hw: HWND, mut at: POINT, open: impl FnOnce(i32)) {
+    let monitor = MonitorFromWindow(hw, MONITOR_DEFAULTTONEAREST);
+    let bar = crate::second::bars().into_iter().map(|(b, _)| b).find(|&b| MonitorFromWindow(b, MONITOR_DEFAULTTONEAREST) == monitor);
+    match bar {
+        Some(bar) => {
+            crate::second::at_monitor(bar, || ClientToScreen(hw, &mut at));
+            let anchor = if vert() { at.y } else { at.x };
+            open(anchor);
+            move_menu(anchor, bar, at_top());
+        }
+        None => {
+            ClientToScreen(hw, &mut at);
+            open(if vert() { at.y } else { at.x });
+        }
+    }
+}
+
 pub(super) unsafe fn on_mouse(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM, k: Kind, x: i32, y: i32) -> LRESULT {
     match msg {
         WM_MOUSEMOVE => {
@@ -46,8 +64,9 @@ pub(super) unsafe fn on_mouse(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM, k: Kin
                     TrackMouseEvent(&mut track);
                 }
                 let o = act_at(k, x, y).map(|a| a.1);
-                if OVER.replace(o) != o {
-                    InvalidateRect(hw, null(), 0);
+                let old = OVER.replace(o);
+                if old != o {
+                    hover_changed(hw, k, old, o);
                 }
             }
         }
@@ -56,6 +75,10 @@ pub(super) unsafe fn on_mouse(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM, k: Kin
         }
         WM_LBUTTONDOWN => {
             let hit = act_at(k, x, y);
+            if k == Kind::Cal && hit.is_none() && quick_time::dismiss() {
+                InvalidateRect(hw, null(), 0);
+                return 0;
+            }
             if CTX.with_borrow(|c| c.is_some()) && !matches!(hit, Some((_, Act::Ctx(_)))) {
                 CTX.set(None); // a click beside the open menu only closes it
             } else if let Some((rc, a)) = hit {
@@ -64,7 +87,7 @@ pub(super) unsafe fn on_mouse(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM, k: Kin
                     TILE_GRAB.set(Some((i, (x, y), (x, y))));
                     SetCapture(hw);
                 } else if let Act::PinItem(idx) = a {
-                    if style() == i18n::style::Style::Win7 {
+                    if crate::start_win7() {
                         run_act(a, rc, x);
                     } else {
                         PIN_DRAG.set(Some(PinDrag { src: PinDragSrc::Top(idx), down: (x, y), cur: (x, y), active: false, dirty: false }));
@@ -111,26 +134,17 @@ pub(super) unsafe fn on_mouse(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM, k: Kin
                         app_menu_path(hw, &path, x, y);
                     }
                 }
-                (Kind::Start, Some((_, Act::Power(1)))) if style() != i18n::style::Style::Win7 => {
-                    let mut at = POINT { x, y };
-                    ClientToScreen(hw, &mut at);
-                    crate::sleep_menu(if vert() { at.y } else { at.x });
+                (Kind::Start, Some((_, Act::Power(1)))) if !crate::start_win7() => {
+                    power_menu_at(hw, POINT { x, y }, |x| crate::sleep_menu(x));
                     return 0;
                 }
-                (Kind::Start, Some((_, Act::Power(2)))) if style() != i18n::style::Style::Win7 => {
-                    let mut at = POINT { x, y };
-                    ClientToScreen(hw, &mut at);
-                    crate::restart_menu(if vert() { at.y } else { at.x });
+                (Kind::Start, Some((_, Act::Power(2)))) if !crate::start_win7() => {
+                    power_menu_at(hw, POINT { x, y }, |x| crate::restart_menu(x));
                     return 0;
                 }
                 (Kind::Wifi, Some((_, Act::Net(_) | Act::NetOff(_)))) if PASS.with_borrow(|p| p.is_none()) => {
                     let i = if let Some((_, Act::Net(i) | Act::NetOff(i))) = act_at(k, x, y) { i } else { NETS.with_borrow(|n| n.iter().position(|n| n.connected)).unwrap_or(0) };
-                    if let Some(ssid) = NETS.with_borrow(|n| n.get(i).map(|n| n.ssid.clone())) {
-                        // keep the menu inside the panel
-                        let (pw, ph) = (sc(size(k).0), sc(size(k).1));
-                        let mh = sc(12 + CTX_ROW * ctx_items(&ssid).len() as i32);
-                        CTX.set(Some((ssid, x.min(pw - sc(CTX_W) - sc(8)).max(sc(8)), y.min(ph - mh - sc(8)).max(sc(8)), now_ms())));
-                    }
+                    open_ctx(i, x, y);
                 }
                 _ => {}
             }
@@ -183,33 +197,11 @@ pub(super) unsafe fn on_mouse(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM, k: Kin
             }
         }
         WM_MOUSEWHEEL => {
-            if k == Kind::Cal && READING.get().is_some() {
-                let delta = (wp >> 16) as i16 as i32;
-                NOTE_SCROLL.set((NOTE_SCROLL.get() - sc(36) * delta / 120).max(0));
-                InvalidateRect(hw, null(), 0);
+            let delta = (wp >> 16) as i16;
+            if k == Kind::Cal {
+                wheel_notes(hw, POINT { x, y }, delta);
             } else if k == Kind::Start {
-                let up = (wp >> 16) as i16 > 0;
-                if crate::mac() {
-                    let st = if grid() { GRID_COLS } else { 2 };
-                    SCROLL.set(if up { SCROLL.get().saturating_sub(st) } else { (SCROLL.get() + st).min(scroll_max()) });
-                    InvalidateRect(hw, null(), 0);
-                } else if style() == i18n::style::Style::Win7 && !(OPEN_PIN_GROUP.get().is_some() && QUERY.with_borrow(|q| q.is_empty())) {
-                    let max_y = win7_max_scroll();
-                    let cur = SCROLL_Y.get();
-                    SCROLL_Y.set(if up { (cur - WHEEL_STEP).max(0) } else { (cur + WHEEL_STEP).min(max_y) });
-                    clear_tile_glide();
-                    InvalidateRect(hw, null(), 0);
-                } else if OPEN_PIN_GROUP.get().is_some() {
-                    if scroll_pin_group(up) {
-                        InvalidateRect(hw, null(), 0);
-                    }
-                } else {
-                    let max_y = max_scroll_y(start_layout(size(Kind::Start).0).content_h);
-                    let cur = SCROLL_Y.get();
-                    SCROLL_Y.set(if up { (cur - WHEEL_STEP).max(0) } else { (cur + WHEEL_STEP).min(max_y) });
-                    clear_tile_glide();
-                    InvalidateRect(hw, null(), 0);
-                }
+                wheel_start(hw, delta);
             }
         }
         winrust_common::touch::WM_GESTURENOTIFY if k == Kind::Start => {
@@ -218,7 +210,7 @@ pub(super) unsafe fn on_mouse(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM, k: Kin
         }
         winrust_common::touch::WM_GESTURE if k == Kind::Start => {
             let step = crate::sc(28).max(1);
-            if crate::mac() {
+            if crate::start_mac() {
                 if let Some(steps) = winrust_common::touch::vertical_pan_steps(hw, lp, step) {
                     if steps != 0 {
                         let st = if grid() { GRID_COLS } else { 2 };
@@ -233,7 +225,7 @@ pub(super) unsafe fn on_mouse(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM, k: Kin
                     }
                     return 0;
                 }
-            } else if style() == i18n::style::Style::Win7 && !(OPEN_PIN_GROUP.get().is_some() && QUERY.with_borrow(|q| q.is_empty())) {
+            } else if crate::start_win7() && !(OPEN_PIN_GROUP.get().is_some() && QUERY.with_borrow(|q| q.is_empty())) {
                 if let Some(dy) = winrust_common::touch::vertical_pan_logical(hw, lp, crate::sc(96).max(96) as u32) {
                     if dy != 0 {
                         let max_y = win7_max_scroll();

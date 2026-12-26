@@ -38,7 +38,7 @@ pub(super) fn migrate_legacy_launcher_hotkey(shortcuts_path: &std::path::Path, l
     }
     let Ok(raw) = std::fs::read_to_string(legacy_path) else { return };
     let val = raw.trim().trim_start_matches('\u{FEFF}').trim();
-    let existing = std::fs::read_to_string(shortcuts_path).unwrap_or_default();
+    let Ok(existing) = crate::style::read_or_missing(shortcuts_path) else { return };
     let has_explicit = existing.lines().any(|l| {
         let l = l.trim().trim_start_matches('\u{FEFF}');
         !l.starts_with('#')
@@ -139,7 +139,10 @@ fn save(t: &Table) -> Result<(), String> {
     }
     let text = format_table(t);
     if text.is_empty() {
-        let _ = std::fs::remove_file(&f);
+        // a file another program holds open cannot go: saying "reset" then would bring the old keys back (#2613)
+        if let Err(e) = std::fs::remove_file(&f) {
+            if e.kind() != std::io::ErrorKind::NotFound { return Err(format!("{}: {e}", f.display())); }
+        }
     } else {
         write_atomic(&f, &text)?;
     }
@@ -189,14 +192,15 @@ pub fn open_tool(tool: Option<&str>) -> bool {
     }
 }
 
+/// Missing or empty. A file that cannot be read is the user's: Notepad opens it as it is.
+pub(super) fn needs_seed(path: &std::path::Path) -> bool {
+    crate::style::read_or_missing(path).is_ok_and(|s| s.trim().is_empty())
+}
+
 /// Opens `shortcuts.txt` in Notepad with normal user rights, seeding a commented reference if missing or empty.
 pub fn open_file_in_notepad() -> bool {
     let Some(f) = file() else { return false };
-    let need_seed = match std::fs::read_to_string(&f) {
-        Ok(s) => s.trim().is_empty(),
-        Err(_) => true,
-    };
-    if need_seed && write_atomic(&f, &template_text(&snapshot())).is_err() {
+    if needs_seed(&f) && write_atomic(&f, &template_text(&snapshot())).is_err() {
         return false;
     }
     let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());

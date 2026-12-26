@@ -48,15 +48,16 @@ impl Surface {
 
 #[derive(Hash, PartialEq, Eq, Clone)]
 struct LabelKey { text: String, max_w: i32, px10: i32, lines: u8 }
-struct CachedLabel { gp: *mut GpBitmap, w: i32, h: i32, text_h: i32, pad: i32, _buf: Box<[u32]> }
+struct CachedLabel { gp: *mut GpBitmap, w: i32, h: i32, text_h: i32, pad: i32, used: u64, _buf: Box<[u32]> }
 impl Drop for CachedLabel { fn drop(&mut self) { if !self.gp.is_null() { unsafe { GdipDisposeImage(self.gp as *mut GpImage); } } } }
 
 #[derive(Clone)]
-struct ItemLayout { idx: usize, name: String, sys_idx: i32, thumb_path: Option<PathBuf>, cx: i32, iy: i32, lbl_top: i32, max_lbl_w: i32, tile: RECT, sel: bool, drop_lit: bool, clip: u8 }
+struct ItemLayout { idx: usize, name: String, sys_idx: i32, link: bool, thumb_path: Option<PathBuf>, cx: i32, iy: i32, lbl_top: i32, max_lbl_w: i32, tile: RECT, sel: bool, drop_lit: bool, clip: u8 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct DragGhostIcon {
     pub sys_idx: i32,
+    pub link: bool,
     pub x: i32,
     pub y: i32,
 }
@@ -96,6 +97,7 @@ thread_local! {
     static STATE: RefCell<DeskState> = RefCell::new(DeskState { hot: -1, ..Default::default() });
     static SURFACE: RefCell<Surface> = RefCell::new(Surface::default());
     static LABELS: RefCell<HashMap<LabelKey, CachedLabel>> = RefCell::new(HashMap::new());
+    static LABEL_TICK: Cell<u64> = const { Cell::new(0) };
     static SYS_FONT: RefCell<Option<(String, i32, LOGFONTW)>> = const { RefCell::new(None) };
 }
 
@@ -111,15 +113,17 @@ fn rect_union(a: RECT, b: RECT) -> RECT {
     if rect_empty(a) { b } else if rect_empty(b) { a } else { RECT { left: a.left.min(b.left), top: a.top.min(b.top), right: a.right.max(b.right), bottom: a.bottom.max(b.bottom) } }
 }
 
+fn label_lines(selected: bool) -> u8 { if selected { u8::MAX } else { 2 } }
 /// Square-proportioned Win11 tile rect hugging the icon and actual wrapped label height.
-pub fn compute_tile_rect(cx: i32, iy: i32, icon_px: i32, cell_w: i32, cell_h: i32, text_h: i32, pad_top: i32, gap: i32, pad_bot: i32, cw: i32, ch: i32) -> (RECT, i32, i32) {
+pub fn compute_tile_rect(cx: i32, iy: i32, icon_px: i32, cell_w: i32, text_h: i32, pad_top: i32, gap: i32, pad_bot: i32, cw: i32, ch: i32) -> (RECT, i32, i32) {
     let max_w = (icon_px + (icon_px * 11) / 10).max(icon_px + 34);
     let min_w = icon_px + 26;
     let tile_w = (cell_w - 10).min(max_w).max(min_w).min(cell_w.max(min_w));
     let half_w = tile_w / 2;
     let lbl_top = iy + icon_px + gap;
     let tile_top = (iy - pad_top).max(1);
-    let max_bot = (tile_top + cell_h - 4).min(ch - 1).max(tile_top + icon_px + gap + 12);
+    // Bound the measured label by the desktop, not the original two-line grid cell.
+    let max_bot = ch - 1;
     let r = RECT { left: (cx - half_w).max(1), top: tile_top, right: (cx + half_w).min(cw - 1), bottom: (lbl_top + text_h + pad_bot).min(max_bot) };
     (r, tile_w, lbl_top)
 }
@@ -166,12 +170,33 @@ pub fn composite_white_over_shadow(text_alpha: &[u8], w: usize, h: usize, dx: us
     out
 }
 
+/// Composites crisp white glyph alpha into premultiplied PARGB with no drop shadow.
+pub fn composite_white_no_shadow(text_alpha: &[u8], w: usize, h: usize) -> Vec<u32> {
+    if w == 0 || h == 0 || text_alpha.len() < w * h { return vec![]; }
+    text_alpha[..w * h].iter().map(|&a| {
+        let a = a as u32;
+        (a << 24) | (a << 16) | (a << 8) | a
+    }).collect()
+}
 
+/// Composites desktop icon label glyphs into premultiplied PARGB, with or without a drop shadow.
+pub fn composite_label(text_alpha: &[u8], w: usize, h: usize, shadow: bool) -> Vec<u32> {
+    if shadow {
+        composite_white_over_shadow(text_alpha, w, h, 1, 1)
+    } else {
+        composite_white_no_shadow(text_alpha, w, h)
+    }
+}
+
+
+mod edit_box;
 mod font;
 mod input;
 mod label;
+mod rename;
 mod render;
 pub use label::{clear_label_cache, set_live, invalidate_wallpaper, request_render, set_drag_ghost, attach};
+pub(crate) use rename::{begin_rename, reset_blink};
 #[cfg(test)]
 use font::{font_family_candidates, wrap_label};
 #[cfg(test)]
@@ -220,8 +245,8 @@ mod tests {
     #[test]
     fn drag_ghost_bounds_cover_every_preview_icon() {
         let ghost = DragGhost { icons: vec![
-            DragGhostIcon { sys_idx: 1, x: 100, y: 100 },
-            DragGhostIcon { sys_idx: 2, x: 300, y: 50 },
+            DragGhostIcon { sys_idx: 1, link: false, x: 100, y: 100 },
+            DragGhostIcon { sys_idx: 2, link: false, x: 300, y: 50 },
         ] };
         let r = drag_ghost_bounds(&ghost, 48).unwrap();
         assert!(r.left <= 98 && r.top <= 48);
@@ -263,6 +288,29 @@ mod tests {
     }
 
     #[test]
+    fn composite_label_omits_shadow_halo_when_disabled_and_draws_shadow_when_enabled() {
+        let mut mask = vec![0u8; 16 * 16];
+        for y in 5..11 { mask[y * 16 + 8] = 255; }
+        mask[7 * 16 + 7] = 128; // anti-aliased edge pixel
+
+        let plain = composite_label(&mask, 16, 16, false);
+        assert_eq!(plain.len(), 16 * 16);
+        for (i, &p) in plain.iter().enumerate() {
+            let a = mask[i] as u32;
+            let expected = (a << 24) | (a << 16) | (a << 8) | a;
+            assert_eq!(p, expected, "pixel {i} must be crisp premultiplied white with zero halo");
+        }
+        // Neighbors including (x+1, y+1) where text_alpha == 0 must stay completely transparent.
+        assert_eq!(plain[6 * 16 + 9], 0);
+        assert_eq!(plain[11 * 16 + 9], 0);
+
+        let shadowed = composite_label(&mask, 16, 16, true);
+        let down_right = shadowed[6 * 16 + 9];
+        assert!((down_right >> 24) > 0, "shadow enabled should darken down-right neighbor");
+        assert_eq!(down_right & 0x00FF_FFFF, 0, "shadow pixels must be black (RGB == 0)");
+    }
+
+    #[test]
     fn rect_union_and_clip_handle_empty_and_bounds() {
         let e = RECT { left: 0, top: 0, right: 0, bottom: 0 };
         let (a, b) = (RECT { left: 10, top: 20, right: 50, bottom: 60 }, RECT { left: -5, top: 40, right: 120, bottom: 90 });
@@ -273,9 +321,19 @@ mod tests {
     }
 
     #[test]
+    fn selection_fits_the_whole_wrapped_label() {
+        let measure = |s: &str| s.chars().count() as i32 * 10;
+        let wrap = |sel| wrap_label("abcdefghijklmnopqrstuvwx", 50, label_lines(sel) as usize, &measure);
+        assert_eq!(wrap(false).len(), 2);
+        assert_eq!(wrap(true).concat(), "abcdefghijklmnopqrstuvwx");
+        let h = 19 * wrap(true).len() as i32;
+        let (tile, _, top) = compute_tile_rect(70, 10, 50, 138, h, 6, 5, 6, 1920, 1080);
+        assert_eq!(tile.bottom, top + h + 6);
+    }
+    #[test]
     fn tile_geometry_hugs_single_vs_double_line_labels() {
-        let (r1, w1, _) = compute_tile_rect(70, 10, 50, 138, 143, 19, 6, 5, 6, 1920, 1080);
-        let (r2, w2, _) = compute_tile_rect(70, 10, 50, 138, 143, 38, 6, 5, 6, 1920, 1080);
+        let (r1, w1, _) = compute_tile_rect(70, 10, 50, 138, 19, 6, 5, 6, 1920, 1080);
+        let (r2, w2, _) = compute_tile_rect(70, 10, 50, 138, 38, 6, 5, 6, 1920, 1080);
         assert_eq!(w1, w2);
         assert!((90..=110).contains(&w1));
         assert!((r1.bottom - r1.top) < (r2.bottom - r2.top));
@@ -284,7 +342,7 @@ mod tests {
     #[test]
     fn render_snapshot_shares_items_until_they_are_edited() {
         let item = |idx: usize| ItemLayout {
-            idx, name: format!("Item {idx}"), sys_idx: 0, thumb_path: Some(PathBuf::from(format!(r"C:\Users\Public\Desktop\Item {idx}.png"))),
+            idx, name: format!("Item {idx}"), sys_idx: 0, link: false, thumb_path: Some(PathBuf::from(format!(r"C:\Users\Public\Desktop\Item {idx}.png"))),
             cx: 0, iy: 0, lbl_top: 0, max_lbl_w: 0, tile: RECT { left: 0, top: 0, right: 10, bottom: 10 }, sel: false, drop_lit: false, clip: 0,
         };
         let mut s = DeskState { items: Rc::new(vec![item(0), item(1)]), ..Default::default() };
@@ -468,7 +526,7 @@ mod tests {
             STATE.with_borrow_mut(|s| {
                 s.icon_px = 48;
                 s.items = Rc::new(vec![ItemLayout {
-                    idx: 0, name: "App".into(), sys_idx: 0, thumb_path: None, cx, iy, lbl_top: iy + 53, max_lbl_w: 68,
+                    idx: 0, name: "App".into(), sys_idx: 0, link: false, thumb_path: None, cx, iy, lbl_top: iy + 53, max_lbl_w: 68,
                     tile: RECT { left: 1, top: 1, right: 75, bottom: 80 }, sel: false, drop_lit: false, clip: 0,
                 }]);
             });

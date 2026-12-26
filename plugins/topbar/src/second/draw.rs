@@ -5,31 +5,64 @@ use super::HOT;
 use super::layout::*;
 
 pub(super) unsafe fn paint(hwnd: HWND) {
+    if crate::mac_dock() {
+        return dock::paint(hwnd);
+    }
     let mut ps: PAINTSTRUCT = zeroed();
     let wdc = BeginPaint(hwnd, &mut ps);
     let mut cr: RECT = zeroed();
     GetClientRect(hwnd, &mut cr);
+    if cr.right <= 0 || cr.bottom <= 0 {
+        EndPaint(hwnd, &ps);
+        return;
+    }
     let alpha = bar_alpha();
+    let per_pixel = alpha < 255;
+    let dib = per_pixel || crate::dim::enabled();
     let (dc, bits) = FRAMES.with_borrow_mut(|frames| {
         let slot = frames.entry(hwnd).or_insert_with(|| Cell::new(FrameBuf::EMPTY));
-        frame_buffer(slot, wdc, cr.right, cr.bottom, alpha < 255)
+        frame_buffer(slot, wdc, cr.right, cr.bottom, dib)
     });
     if dc.is_null() {
         EndPaint(hwnd, &ps);
         return;
     }
+    let _pm = winrust_common::dwrite::premultiplied_scope(per_pixel); // as the main bar: `present` reads the alpha
     SetBkMode(dc, TRANSPARENT as i32);
-    let [f_txt, f_small, _, f_bold] = bar_fonts();
+    let [f_txt, f_small, f_glyph, f_bold] = bar_fonts();
     let of = SelectObject(dc, f_txt);
     let p = pal();
     if crate::win7() {
         crate::paint::aero_layer(dc, cr); // the same aero pane as the main bar's, hairline included
     } else {
         fill(dc, cr, p.bg, 0);
-        let edge = if at_top() { cr.bottom - 1 } else { 0 };
-        fill(dc, RECT { left: 0, top: edge, right: cr.right, bottom: edge + 1 }, p.line, 0);
+        if crate::opt(crate::Opt::FlatBar) == 0 {
+            let line = match current_edge() {
+                workarea::Edge::Top => RECT { left: 0, top: cr.bottom - 1, right: cr.right, bottom: cr.bottom },
+                workarea::Edge::Bottom => RECT { left: 0, top: 0, right: cr.right, bottom: 1 },
+                workarea::Edge::Left => RECT { left: cr.right - 1, top: 0, right: cr.right, bottom: cr.bottom },
+                workarea::Edge::Right => RECT { left: 0, top: 0, right: 1, bottom: cr.bottom },
+            };
+            fill(dc, line, p.line, 0);
+        }
     }
-    let bg = background(bits, cr.right, cr.bottom);
+    winrust_common::dwrite::begin_text_frame(dc, cr.right, cr.bottom);
+    let bg = if per_pixel { background(bits, cr.right, cr.bottom) } else { Vec::new() };
+
+    if vert() {
+        vertical::paint_vert(hwnd, dc, cr, [f_txt, f_small, f_glyph, f_bold]);
+    } else {
+        paint_horiz(hwnd, dc, cr, [f_txt, f_small, f_glyph, f_bold]);
+    }
+
+    winrust_common::dwrite::finish_text_frame();
+    present(hwnd, wdc, dc, bits, &bg, cr, alpha, per_pixel, crate::dim::amount(hwnd));
+    SelectObject(dc, of);
+    EndPaint(hwnd, &ps);
+}
+
+unsafe fn paint_horiz(hwnd: HWND, dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
+    let [_, f_small, _, f_bold] = fonts;
 
     let (top, bot) = (bar_btn_inset(), cr.bottom - bar_btn_inset());
     let mid = (top + bot) / 2;
@@ -83,7 +116,7 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                 task_icon(dc, ic, x + (bw - isz) / 2, mid - isz / 2 - sc(2), isz, att, &b.wins);
                 if !away && !b.wins.is_empty() {
                     let pw = if act { sc(18) } else { sc(6) };
-                    app_mark(dc, RECT { left: x + (bw - pw) / 2, top: bot - bar_mark_gap(), right: x + (bw + pw) / 2, bottom: bot - sc(1) }, bw, &b.wins, if act || att { pal().accent } else { pal().dim }, act || att, false);
+                    app_pill(dc, RECT { left: x + (bw - pw) / 2, top: bot - bar_mark_gap(), right: x + (bw + pw) / 2, bottom: bot - sc(1) }, bw, &b.wins, if act || att { pal().accent } else { pal().dim }, act || att);
                 }
             }
         }
@@ -119,13 +152,13 @@ pub(super) unsafe fn paint(hwnd: HWND) {
         }
         let (tm, dt) = clock_texts();
         SelectObject(dc, f_bold);
-        text(dc, &tm, RECT { bottom: mid + sc(1), ..cb }, pal().text, DT_CENTER);
+        text(dc, &tm, RECT { bottom: if dt.is_empty() { cb.bottom } else { mid + sc(1) }, ..cb }, pal().text, DT_CENTER);
         SelectObject(dc, f_small);
         text(dc, &dt, RECT { top: mid - sc(1), ..cb }, mix(pal().dim, pal().text, 0.35), DT_CENTER);
     }
 
-    present(hwnd, wdc, dc, bits, &bg, cr, alpha);
-    SelectObject(dc, of);
-    EndPaint(hwnd, &ps);
+    if side.widgets_w > 0 {
+        crate::widgets::paint(dc, side.widgets_x(cr.right), top, bot);
+    }
 }
 

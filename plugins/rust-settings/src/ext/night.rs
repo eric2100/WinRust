@@ -4,7 +4,7 @@ use crate::sys::{self, wide};
 use std::{ptr::null, time::Duration};
 use windows_sys::Win32::{Foundation::*, System::Registry::HKEY_CURRENT_USER};
 
-const NIGHT: &str = r"Software\WinRust\NightLight";
+pub const NIGHT: &str = r"Software\WinRust\NightLight";
 use winrust_common::startup::RUN_KEY as RUN;
 
 /// The strengths on offer: Kelvin (0 = off).
@@ -16,7 +16,7 @@ pub fn night_kelvin() -> u32 {
 
 pub fn night_text() -> String {
     match night_kelvin() {
-        0 => t!("Выкл.", "Off", ja: "オフ", pt: "Desligado", zh: "关", es: "Desactivado", de: "Aus", fr: "Désactivé", tr: "Kapalı", tw: "關閉", uk: "Вимк.").into(),
+        0 => t!("Выкл.", "Off", ar: "إيقاف", ja: "オフ", pt: "Desligado", zh: "关", es: "Desactivado", de: "Aus", fr: "Désactivé", tr: "Kapalı", tw: "關閉", uk: "Вимк.").into(),
         k => format!("{k} K"),
     }
 }
@@ -376,4 +376,3 @@ mod night_ramp_tests {
 }
 
 // ---- installed programs ----
-

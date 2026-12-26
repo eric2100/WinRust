@@ -113,7 +113,12 @@ pub(crate) fn prtsc_region_of(set: u32) -> bool {
 }
 
 pub(crate) fn uncombine() -> bool {
-    opt(Opt::NeverCombine) != 0
+    opt(Opt::NeverCombine) != 0 || side_titles()
+}
+
+/// The wide side bar: a row with the title for every window.
+pub(crate) fn side_titles() -> bool {
+    opt(Opt::SideTitles) != 0 && vert()
 }
 
 /// Windows 7 style: every taskbar button is a wide pane with the app's name on it, a two-column Start menu and a dark
@@ -121,6 +126,13 @@ pub(crate) fn uncombine() -> bool {
 pub(crate) fn win7() -> bool {
     style() == Style::Win7
 }
+
+/// Windows 7 two-column Start menu: always on in the Windows 7 style, or opt-in on any other style.
+pub(crate) fn start_win7() -> bool { start_win7_of(win7(), opt(Opt::StartWin7)) }
+pub(crate) fn start_win7_of(style_win7: bool, opt_val: u32) -> bool { style_win7 || opt_val != 0 }
+/// macOS Start layout: active in the macOS style unless the Windows 7 Start menu is enabled.
+pub(crate) fn start_mac() -> bool { start_mac_of(mac(), start_win7()) }
+pub(crate) fn start_mac_of(is_mac: bool, is_win7: bool) -> bool { is_mac && !is_win7 }
 
 /// Whether the Settings gear shows at the bar's left end. The Windows 7 style keeps it in the tools dropdown.
 pub(crate) fn gear_on_bar() -> bool {
@@ -140,7 +152,7 @@ pub(crate) fn bar_button_limits() -> (i32, i32, i32) {
 
 /// Gap between the bar's app buttons.
 pub(crate) fn bar_gap() -> i32 {
-    sc(if win7() { 3 } else { 4 })
+    sc(if side_titles() { 2 } else if win7() { 3 } else { 4 })
 }
 
 /// Whether app buttons get a label and a wide slot: the never-combine option on any style, and always in Win7,
@@ -175,8 +187,15 @@ pub(crate) fn set_opt(o: Opt, v: u32) {
         let bar = BAR.load(Relaxed) as HWND;
         if !bar.is_null() { unsafe { PostMessageW(bar, ATTENTION_CHANGED, 0, 0); } }
     }
+    if matches!(o, Opt::DimIdle | Opt::DimStrength | Opt::DimDelay) {
+        let bar = BAR.load(Relaxed) as HWND;
+        if !bar.is_null() { unsafe { PostMessageW(bar, DIM_CHANGED, 0, 0); } }
+    }
     let f = appdata_file(OPTS[o as usize].1);
     let _ = if v == 0 { std::fs::remove_file(f) } else { std::fs::write(f, v.to_string()) };
+    if matches!(o, Opt::StartProgram) {
+        start_program::forget();
+    }
     // The global reset uses the same setting path as the explicit Off choice.
     if matches!(o, Opt::StartRecent) && StartRecentLayout::from_opt(v) == StartRecentLayout::Off {
         crate::fly::clear_windows_recent();
@@ -282,6 +301,22 @@ pub(super) fn wide(s: &str) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn start_win7_is_on_for_win7_style_or_opt() {
+        assert!(!start_win7_of(false, 0));
+        assert!(start_win7_of(false, 1));
+        assert!(start_win7_of(true, 0));
+        assert!(start_win7_of(true, 1));
+    }
+
+    #[test]
+    fn start_mac_yields_to_win7_start() {
+        assert!(!start_mac_of(false, false));
+        assert!(!start_mac_of(false, true));
+        assert!(start_mac_of(true, false));
+        assert!(!start_mac_of(true, true));
+    }
 
     #[test]
     fn screenshot_region_is_opt_in_and_style_independent() {

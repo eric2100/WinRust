@@ -12,7 +12,7 @@ use winrust_common::style::{self, Style, pal};
 thread_local! {
     static BG: Cell<(u32, isize)> = const { Cell::new((0, 0)) };
     static FONT: Cell<isize> = const { Cell::new(0) };
-    pub(super) static MENU: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) }; // labels of the owner-drawn menu items
+    pub(super) static MENU: RefCell<Vec<(String, bool)>> = const { RefCell::new(Vec::new()) }; // (label, checkmark gutter) of owner-drawn menu items
 }
 
 /// The interface face of the current style (for hand-painted text drawn with draw::Font).
@@ -52,6 +52,11 @@ fn brush() -> HBRUSH {
 }
 
 /// The darker band behind notepad's tabs; the title bar takes it too.
+/// Whether a tab this wide has its closing cross: a narrow one would be little else, so there only the current one has it.
+pub fn tab_cross(width: i32, active: bool) -> bool {
+    active || width >= px(70)
+}
+
 pub fn strip() -> u32 {
     let p = pal();
     crate::anim::mix(p.bg, 0, if style::style().light() { 0.06 } else { 0.3 })
@@ -94,20 +99,43 @@ pub fn hook(main: HWND) {
 
 pub fn add_menu_label(s: &str) -> usize {
     MENU.with_borrow_mut(|m| {
-        m.push(s.to_string());
+        m.push((s.to_string(), false));
         m.len() - 1
     })
 }
 
+pub fn mark_checkable_menu(menu: HMENU) {
+    if menu.is_null() {
+        return;
+    }
+    let count = unsafe { GetMenuItemCount(menu) }.max(0) as u32;
+    for i in 0..count {
+        let mut info: MENUITEMINFOW = unsafe { std::mem::zeroed() };
+        info.cbSize = size_of::<MENUITEMINFOW>() as u32;
+        info.fMask = MIIM_DATA;
+        if unsafe { GetMenuItemInfoW(menu, i, 1, &mut info) } != 0 {
+            MENU.with_borrow_mut(|m| {
+                if let Some(entry) = m.get_mut(info.dwItemData) {
+                    entry.1 = true;
+                }
+            });
+        }
+    }
+}
+
 /// RichEdit takes its colours through messages of its own.
 pub fn colour(edit: HWND) {
+    send(edit, crate::richedit::EM_SETBKGNDCOLOR, 0, pal().bg as isize);
+    text_colour(edit, pal().text);
+}
+
+/// Recolours the text of a RichEdit; that alone does not make it "modified".
+pub fn text_colour(edit: HWND, colour: u32) {
     use crate::richedit::*;
-    let p = pal();
-    send(edit, EM_SETBKGNDCOLOR, 0, p.bg as isize);
     let mut f: CHARFORMATW = unsafe { std::mem::zeroed() };
     f.cbSize = size_of::<CHARFORMATW>() as u32;
     f.dwMask = CFM_COLOR;
-    f.crTextColor = p.text;
+    f.crTextColor = colour;
     let dirty = send(edit, EM_GETMODIFY, 0, 0);
     for scope in [SCF_DEFAULT, SCF_ALL] {
         send(edit, EM_SETCHARFORMAT, scope as usize, &f as *const _ as isize);
@@ -125,7 +153,13 @@ unsafe extern "system" fn style_child(h: HWND, _: LPARAM) -> i32 {
         (_, false) => "DarkMode_Explorer",
         _ => "Explorer",
     };
+    // a box of several lines has a scroll bar, which stays white in DarkMode_CFD
+    let many = class == "edit" && unsafe { GetWindowLongW(h, GWL_STYLE) } & ES_MULTILINE != 0;
+    let theme = if many && theme == "DarkMode_CFD" { "DarkMode_Explorer" } else { theme };
     unsafe { SetWindowTheme(h, w(theme).as_ptr(), null()) };
+    if many || class == "listbox" {
+        unsafe { SetWindowSubclass(h, Some(edge_proc), 2, 0) };
+    }
     match class.as_str() {
         "richedit50w" => colour(h),
         "syslistview32" => {
@@ -197,7 +231,7 @@ fn restyle(main: HWND) {
 
 
 mod paint;
-use paint::{draw_button, draw_menu, header_proc, measure_menu};
+use paint::{draw_button, draw_menu, edge_proc, header_proc, measure_menu};
 
 unsafe extern "system" fn window_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _: usize, _: usize) -> LRESULT {
     if msg == style::msg() {

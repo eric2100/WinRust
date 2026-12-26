@@ -23,7 +23,8 @@ pub(crate) struct NavItem { pub(crate) title: String, pub(crate) path: PathBuf, 
 pub(crate) const NAV_DRIVE: i32 = 52; // a drive row also shows how full it is
 
 pub(crate) fn nav_h(it: &NavItem) -> i32 {
-    sc(if it.path.as_os_str().is_empty() { NAV_HEAD } else if it.cap.is_some() { NAV_DRIVE } else { NAV_ROW })
+    let spacing = compact::cur();
+    sc(if it.path.as_os_str().is_empty() { spacing.nav_head } else if it.cap.is_some() { spacing.nav_drive } else { spacing.nav_row })
 }
 
 thread_local! {
@@ -174,9 +175,16 @@ pub fn set_onedrive_hidden(hide: bool) -> std::io::Result<()> {
 /// Update pins without rescanning the drives and portable devices.
 pub fn nav_refresh_pins() {
     if NAVWND.get() == 0 { return; }
-    // another window hid or showed the OneDrive row: rebuild the pane (only the fixed row counts, not a pin of that folder)
-    let shown = NAV.with_borrow(|nav| nav.iter().any(|x| x.glyph == ONEDRIVE_GLYPH));
-    if shown != (onedrive().is_some() && !onedrive_hidden()) { nav_refresh(); return; }
+    if labels::reload() {
+        nav_refresh();
+        let tabs = ST.with_borrow(|st| st.tab);
+        if !tabs.is_null() { unsafe { InvalidateRect(tabs, ptr::null(), 0); } }
+        return;
+    }
+    // another window hid or showed the OneDrive row: rebuild the pane (only the fixed row counts, not a pin of that folder);
+    // so does Windows' switch for recent items
+    let (shown, files) = NAV.with_borrow(|nav| (nav.iter().any(|x| x.glyph == ONEDRIVE_GLYPH), nav.iter().any(|x| x.path.as_os_str() == RECENT)));
+    if shown != (onedrive().is_some() && !onedrive_hidden()) || files != recent_allowed() { nav_refresh(); return; }
     let rows = pin_rows();
     let changed = NAV.with_borrow_mut(|nav| {
         let range = FIRST_PIN..FIRST_PIN + PIN_COUNT.get();

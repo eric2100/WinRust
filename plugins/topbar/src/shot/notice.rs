@@ -14,6 +14,7 @@ thread_local! {
     static SHOTS: RefCell<Vec<NoticeShot>> = const { RefCell::new(Vec::new()) }; // the shots the notice's bar still holds, newest first
     static SEL: Cell<usize> = const { Cell::new(0) }; // which of them the bar shows
     static DEADLINE: Cell<Option<std::time::Instant>> = const { Cell::new(None) }; // when the shown one fades away
+    static HELD: Cell<Option<std::time::Duration>> = const { Cell::new(None) }; // what was left when the pointer came onto the bar
 }
 
 const NOTICE_MAX: usize = 5; // the bar keeps the newest five
@@ -65,6 +66,7 @@ pub(super) unsafe fn notice_as(bar: HWND, path: &str, plain: String, video: bool
 unsafe fn arm(bar: HWND) {
     if show_tip(String::new(), crate::barmon::left() + crate::barmon::width() / 2, true) {
         DEADLINE.set(Some(std::time::Instant::now() + std::time::Duration::from_millis(NOTICE_MS)));
+        HELD.set(None);
         SetTimer(bar, 6, 50, None); // timer 6 ticks the fade line (twice a second per cent: it slides, not steps) and, in the end, takes the bar away
     } else {
         forget_notice(); // a fullscreen app holds the tip down: nothing is on screen to hold on to
@@ -97,14 +99,14 @@ fn notice_sel_path() -> Option<PathBuf> {
 /// What the bar paints: its title, its sub-line (time · size · Click to edit), the shown picture's file,
 /// and which of how many.
 pub(crate) fn notice_data() -> (String, String, String, usize, usize) {
-    let title = t!("Скриншот сохранён", "Screenshot saved", ja: "スクリーンショットを保存しました", pt: "Captura de tela salva", zh: "截图已保存", es: "Captura guardada", de: "Screenshot gespeichert", fr: "Capture d’écran enregistrée", tr: "Ekran görüntüsü kaydedildi", tw: "截圖已儲存", ko: "스크린샷 저장됨", uk: "Знімок екрана збережено").to_string();
-    let click = t!("Нажмите, чтобы изменить", "Click to edit", tw: "按一下以編輯", zh: "点击编辑", uk: "Натисніть, щоб змінити").to_string();
+    let title = t!("Скриншот сохранён", "Screenshot saved", ar: "حُفظت لقطة الشاشة", ja: "スクリーンショットを保存しました", pt: "Captura de tela salva", zh: "截图已保存", es: "Captura guardada", de: "Screenshot gespeichert", fr: "Capture d’écran enregistrée", tr: "Ekran görüntüsü kaydedildi", tw: "截圖已儲存", ko: "스크린샷 저장됨", uk: "Знімок екрана збережено").to_string();
+    let click = t!("Нажмите, чтобы изменить", "Click to edit", ar: "انقر للتحرير", tw: "按一下以編輯", zh: "点击编辑", es: "Haz clic para editar", uk: "Натисніть, щоб змінити", fr: "Cliquez pour modifier", de: "Zum Bearbeiten klicken", tr: "Düzenlemek için tıklayın").to_string();
     SHOTS.with_borrow(|s| {
         let n = s.len();
         let i = SEL.get().min(n.saturating_sub(1));
         match s.get(i) {
             Some(sh) if sh.video => {
-                let open = t!("Нажмите, чтобы открыть", "Click to open", ja: "クリックして開く", pt: "Clique para abrir", zh: "点击打开", cs: "Kliknutím otevřete", es: "Haz clic para abrir", de: "Zum Öffnen klicken", fr: "Cliquez pour ouvrir", tr: "Açmak için tıklayın", tw: "按一下以開啟", ko: "클릭하여 열기", uk: "Натисніть, щоб відкрити");
+                let open = t!("Нажмите, чтобы открыть", "Click to open", ar: "انقر للفتح", ja: "クリックして開く", pt: "Clique para abrir", zh: "点击打开", cs: "Kliknutím otevřete", es: "Haz clic para abrir", de: "Zum Öffnen klicken", fr: "Cliquez pour ouvrir", tr: "Açmak için tıklayın", tw: "按一下以開啟", ko: "클릭하여 열기", uk: "Натисніть, щоб відкрити");
                 (sh.title.clone().unwrap_or(title), format!("{} · {} · {}", sh.time, sh.size, open), sh.path.to_string_lossy().into_owned(), i + 1, n)
             }
             Some(sh) => (title, format!("{} · {} · {}", sh.time, sh.size, click), sh.path.to_string_lossy().into_owned(), i + 1, n),
@@ -119,6 +121,12 @@ pub(crate) fn notice_remaining() -> f32 {
         Some(t) => ((t - std::time::Instant::now()).as_millis() as f32 / NOTICE_MS as f32).clamp(0.0, 1.0),
         None => 1.0,
     }
+}
+
+/// A tick with the pointer on the bar: the new deadline, and what was left when the pointer arrived (`left`).
+fn hold(deadline: std::time::Instant, left: Option<std::time::Duration>, now: std::time::Instant) -> (std::time::Instant, std::time::Duration) {
+    let left = left.unwrap_or_else(|| deadline.saturating_duration_since(now));
+    (now + left, left)
 }
 
 /// The shown picture leaves the bar (its fade ran out, or a button took it); the next older one, if any,
@@ -159,9 +167,12 @@ pub(crate) unsafe fn notice_tick(bar: HWND) {
     }
     if popups::pointer_on_tip() {
         if let Some(t) = DEADLINE.get() {
-            DEADLINE.set(Some(t + std::time::Duration::from_millis(120))); // the fade holds while the pointer rests on the bar
+            let (t, left) = hold(t, HELD.get(), std::time::Instant::now()); // the fade holds while the pointer rests on the bar
+            DEADLINE.set(Some(t));
+            HELD.set(Some(left));
         }
     } else if let Some(t) = DEADLINE.get() {
+        HELD.set(None);
         if std::time::Instant::now() >= t {
             take_sel();
             if notice_on() {
@@ -207,7 +218,7 @@ pub(crate) unsafe fn notice_btn(bar: HWND, b: NoticeBtn) {
                     arm(bar);
                 } else {
                     hide_tip(bar);
-                    say(bar, t!("Снимок на буфере обмена", "Copied to the clipboard", ja: "クリップボードにコピーしました", pt: "Copiado para a área de transferência", zh: "已复制到剪贴板", es: "Copiado al portapapeles", de: "In die Zwischenablage kopiert", fr: "Copié dans le presse-papiers", tr: "Panoya kopyalandı", tw: "已複製到剪貼簿", ko: "클립보드에 복사됨", uk: "Скопійовано до буфера обміну").to_string());
+                    say(bar, t!("Снимок на буфере обмена", "Copied to the clipboard", ar: "نُسخ إلى الحافظة", ja: "クリップボードにコピーしました", pt: "Copiado para a área de transferência", zh: "已复制到剪贴板", es: "Copiado al portapapeles", de: "In die Zwischenablage kopiert", fr: "Copié dans le presse-papiers", tr: "Panoya kopyalandı", tw: "已複製到剪貼簿", ko: "클립보드에 복사됨", uk: "Скопійовано до буфера обміну").to_string());
                 }
             }
         }
@@ -235,5 +246,23 @@ pub(crate) unsafe fn notice_btn(bar: HWND, b: NoticeBtn) {
             });
             arm(bar);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn the_pointer_holds_the_countdown_and_adds_no_time() {
+        let t0 = Instant::now();
+        let (mut deadline, mut left, mut now) = (t0 + Duration::from_secs(5), None, t0);
+        for _ in 0..600 {
+            now += Duration::from_millis(50); // half a minute of timer ticks
+            let held = hold(deadline, left, now);
+            (deadline, left) = (held.0, Some(held.1));
+        }
+        assert_eq!(deadline - now, Duration::from_millis(4950), "what was left when the pointer arrived");
     }
 }

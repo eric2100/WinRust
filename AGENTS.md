@@ -49,7 +49,7 @@ start the installer through `explorer.exe` (details in `docs/agents/gotchas.md`)
 |---|---|
 | `src/main.rs` | the `PLUGINS` table and shared state |
 | `src/install/` | what each plugin changes and how it is undone, a file per plugin |
-| `src/cli.rs`, `src/ui.rs`, `src/update/` | command line, window, self update |
+| `src/cli.rs`, `src/ui.rs`, `src/update/` | command line, window (`ui/desk.rs` draws the desktop of components, `ui/layout.rs` places them), self update |
 | `common/` | `winrust-common`: `t!`/`tf!` translations, style, registry, services, processes, MFT. Look here before writing a helper |
 | `plugins/*`, `ReShell/` | the programs; the big ones have their own `AGENTS.md` (see the table above) |
 | `vendor/rust-glass/` | glass renderer, an own Cargo project |
@@ -73,4 +73,4 @@ Full build: `scripts\build-all.ps1`. Adding a plugin: `docs/agents/build-and-tes
 - User-visible texts go through `t!` / `tf!` (12 languages, see `common/AGENTS.md`).
 - Configurable shortcuts go through `common::shortcuts` (see `docs/agents/shortcuts.md`), not hardcoded VK checks.
 - `README*.md` and `ROADMAP*.md` exist in several languages: change them together.
-- Rust 1.85 MSRV (edition 2024): avoid post-1.85 syntax such as `if let ... && ...` let-chains (Rust 1.88); use nested `if` blocks.
+- Rust 1.95 or later (edition 2024): the locked dependencies need it (`sysinfo`).

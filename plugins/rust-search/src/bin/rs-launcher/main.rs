@@ -1,5 +1,6 @@
 // Alt+Space opens a search card; results come from the `rs --serve` services (one pipe per drive).
-// Type to search, Up/Down (or mouse) to pick, Enter to open, Ctrl+Enter to show in Explorer, Esc to close.
+// Type to search, Up/Down (or mouse) to pick, Enter to open, Ctrl+Enter to show in Explorer,
+// Ctrl+Shift+C to copy the path, Esc to close.
 // `rs-launcher --autostart` registers it to start at logon.
 //
 // Everything is drawn by hand into one back buffer (GDI+ for the anti-aliased shapes, GDI for ClearType
@@ -129,17 +130,20 @@ fn main() {
     if winrust_common::extract::serve_filter() {
         return;
     }
-    if std::env::args().nth(1).as_deref() == Some("--check") {
-        std::process::exit(mods_rt::check_cli(&std::env::args().nth(2).unwrap_or_default()));
+    if winrust_common::launch::args().nth(1).as_deref() == Some("--check") {
+        std::process::exit(mods_rt::check_cli(&winrust_common::launch::args().nth(2).unwrap_or_default()));
     }
-    if std::env::args().nth(1).as_deref() == Some("--autostart") {
+    if winrust_common::launch::args().nth(1).as_deref() == Some("--autostart") {
         let exe = std::env::current_exe().unwrap();
-        let ok = std::process::Command::new("reg")
+        let ok = std::process::Command::new(winrust_common::launch::system_program("reg"))
             .args(winrust_common::reg::user_args(&["add", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "/v", "rs-launcher", "/t", "REG_SZ", "/d", &format!("\"{}\"", exe.display()), "/f"]))
             .status()
             .map(|s| s.success())
             .unwrap_or(false);
         std::process::exit(if ok { 0 } else { 1 });
+    }
+    if winrust_common::launch::leave_job() {
+        return;
     }
     unsafe {
         SetProcessDPIAware();
@@ -154,7 +158,7 @@ fn main() {
         let hi = GetModuleHandleW(null());
         let cls = wide("rs_launcher");
         RegisterClassW(&WNDCLASSW {
-            style: CS_DROPSHADOW,
+            style: CS_DROPSHADOW | CS_DBLCLKS,
             lpfnWndProc: Some(wndproc),
             cbClsExtra: 0,
             cbWndExtra: 0,
@@ -165,10 +169,10 @@ fn main() {
             lpszMenuName: null(),
             lpszClassName: cls.as_ptr(),
         });
-        let main = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST, cls.as_ptr(), wide("rs launcher").as_ptr(), WS_POPUP, 0, 0, 10, 10, null_mut(), null_mut(), hi, null());
+        let main = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST, cls.as_ptr(), wide(launcher_title()).as_ptr(), WS_POPUP, 0, 0, 10, 10, null_mut(), null_mut(), hi, null());
         if main.is_null() {
-            let msg = wide(&winrust_common::tf!("cannot create window (error {})", "cannot create window (error {})", zh: "无法创建搜索窗口（错误代码 {}）", tw: "無法建立視窗（錯誤 {}）", uk: "не вдалося створити вікно (помилка {})", GetLastError()));
-            MessageBoxW(null_mut(), msg.as_ptr(), wide("rs launcher").as_ptr(), MB_ICONERROR);
+            let msg = wide(&winrust_common::tf!("cannot create window (error {})", "cannot create window (error {})", ar: "تعذر إنشاء النافذة (الخطأ {})", zh: "无法创建搜索窗口（错误代码 {}）", es: "no se puede crear la ventana (error {})", tw: "無法建立視窗（錯誤 {}）", uk: "не вдалося створити вікно (помилка {})", fr: "impossible de créer la fenêtre (erreur {})", de: "Fenster kann nicht erstellt werden (Fehler {})", tr: "pencere oluşturulamadı (hata {})", GetLastError()));
+            MessageBoxW(null_mut(), msg.as_ptr(), wide(launcher_title()).as_ptr(), MB_ICONERROR);
             return;
         }
 
@@ -180,8 +184,8 @@ fn main() {
 
         if sync_hotkeys(main, true) == Some(false) {
             let key = winrust_common::shortcuts::get(winrust_common::shortcuts::Action::SearchOpen).display();
-            let text = winrust_common::tf!("{} занят (запускатель уже работает?)", "{} is taken (is the launcher already running?)", ja: "{} は使用中です（ランチャーが既に実行中では？）", pt: "{} está em uso (o iniciador já está em execução?)", zh: "{} 已被占用（启动器是否已在运行？）", tw: "{} 已被佔用（啟動器是否已在執行中？）", uk: "{} зайнято (запускач уже працює?)", key);
-            MessageBoxW(null_mut(), wide(&text).as_ptr(), wide("rs launcher").as_ptr(), MB_ICONERROR);
+            let text = winrust_common::tf!("{} занят (запускатель уже работает?)", "{} is taken (is the launcher already running?)", ar: "{} مستخدم (هل المشغّل يعمل بالفعل؟)", ja: "{} は使用中です（ランチャーが既に実行中では？）", pt: "{} está em uso (o iniciador já está em execução?)", zh: "{} 已被占用（启动器是否已在运行？）", es: "{} está ocupado (¿el iniciador ya está en ejecución?)", tw: "{} 已被佔用（啟動器是否已在執行中？）", uk: "{} зайнято (запускач уже працює?)", fr: "{} est déjà pris (le lanceur est-il déjà ouvert ?)", de: "{} ist belegt (läuft der Starter bereits?)", tr: "{} kullanımda (başlatıcı zaten çalışıyor mu?)", key);
+            MessageBoxW(null_mut(), wide(&text).as_ptr(), wide(launcher_title()).as_ptr(), MB_ICONERROR);
             return;
         }
         load_mods(main);
@@ -212,7 +216,11 @@ mod tests {
         for f in ["AppData", r"AppData\Roaming", "Documents", "Desktop"] {
             assert!(protected(&format!("{home}\\{f}")), "{f}");
         }
-        assert!(protected(&std::env::var("CommonProgramFiles").unwrap()));
+        // `CommonProgramFiles` is a machine default, but a test process may run without it (the shell here
+        // does), so a missing variable is skipped rather than panicking the suite.
+        if let Ok(cpf) = std::env::var("CommonProgramFiles") {
+            assert!(protected(&cpf));
+        }
         assert!(!protected(&format!(r"{home}\Documents\a.txt")) && !protected(&format!(r"{home}\Projects")));
     }
 
@@ -239,6 +247,15 @@ mod tests {
         assert!(!doomed.exists());
         assert!(outside.join("keep.txt").exists(), "junction target must survive");
         fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn copy_path_gives_files_and_programs_but_not_rows_without_a_path() {
+        assert_eq!(path_text(r"C:\My files\a b.txt").as_deref(), Some(r#""C:\My files\a b.txt""#));
+        assert_eq!(path_text(r"shell:AppsFolder\C:\Tools\x.exe").as_deref(), Some(r#""C:\Tools\x.exe""#));
+        assert_eq!(path_text(r"shell:AppsFolder\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"), None);
+        let sum = quick::answers("2+2", &[], Vec::new);
+        assert!(!sum.is_empty() && sum.iter().all(|r| path_text(r).is_none()), "{sum:?}");
     }
 
     #[test]

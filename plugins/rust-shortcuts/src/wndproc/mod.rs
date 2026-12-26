@@ -80,6 +80,8 @@ pub(crate) unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
                             a.show_all = true;
                         }
                         a.scroll = 0;
+                        a.query.clear(); // what was typed before would filter the page that was asked for
+                        a.armed_reset = false; // it was armed for the page shown before
                     });
                     InvalidateRect(hwnd, null(), 0);
                 }
@@ -157,16 +159,23 @@ pub(crate) unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
         }
         WM_LBUTTONUP => input::on_lbutton_up(hwnd, lp),
         WM_RBUTTONUP => input::on_rbutton_up(hwnd, lp),
+        WM_CONTEXTMENU if lp == -1 => input::on_menu_key(hwnd),
         WM_TIMER => {
             match wp {
                 TIMER_SEARCH_ANIM => {
+                    // by elapsed time: 0.11 of the way per 16 ms (a first frame counts as one)
+                    thread_local!(static LAST: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) });
+                    let ms = LAST.replace(Some(std::time::Instant::now())).map_or(16.0, |t| t.elapsed().as_secs_f32() * 1000.0);
+                    let step = 0.11 * if ms > 50.0 { 1.0 } else { ms / 16.0 };
                     let keep = APP.with_borrow_mut(|a| {
-                        let (next, keep) = step_search_anim(a.search_anim, a.search_focused, 0.11);
+                        let (next, keep) = step_search_anim(a.search_anim, a.search_focused, step);
                         a.search_anim = next;
                         keep
                     });
                     if !keep {
                         KillTimer(hwnd, TIMER_SEARCH_ANIM);
+                    } else {
+                        winrust_common::frames::next(hwnd, TIMER_SEARCH_ANIM);
                     }
                     InvalidateRect(hwnd, null(), 0);
                 }

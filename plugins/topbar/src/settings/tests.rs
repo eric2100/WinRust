@@ -40,6 +40,19 @@ fn a_look_stays_on_over_another_base_theme() {
 }
 
 #[test]
+fn a_sections_reset_covers_the_options_its_rows_set() {
+    let reset = include_str!("reset.rs");
+    // one section's arm of `reset_section`: from its number to the next one's
+    let arm = |n: usize| reset.split(&format!("\n        {n} => ")).nth(1).unwrap().split(&format!("\n        {} => ", n + 1)).next().unwrap();
+    let missed: Vec<&str> = [(0, "FlatBar"), (2, "NavigationIconPx"), (3, "NoStartSearch"), (3, "StartWin7"), (3, "StartRecent"), (3, "HideStartPower"), (4, "DragCancel"), (4, "NoEmoji"), (5, "IslandRest"), (6, "RecNoSound")]
+        .into_iter()
+        .filter(|&(s, o)| !arm(s).contains(&format!("Opt::{o}")))
+        .map(|(_, o)| o)
+        .collect();
+    assert!(missed.is_empty(), "left as they were by their section's reset: {missed:?}");
+}
+
+#[test]
 fn keys_skip_captions_and_stop_at_the_ends() {
     let live = [false, true, true, false, true];
     assert_eq!(step(&live, None, true), Some(1)); // the caption on top is skipped
@@ -67,6 +80,22 @@ fn a_tall_note_pushes_the_rows_after_it_down() {
     assert_eq!(tops, vec![0, ROW, ROW + 90, 2 * ROW + 90]);
     assert_eq!(max_scroll(tops[3], 100), TOP + 2 * ROW + 90 + 24 - 100); // the whole note can be scrolled into view
     assert_eq!(keep_visible(0, tops[2], tops[3], 200), TOP + 2 * ROW + 90 + 12 - 200);
+}
+
+#[test]
+fn a_stationary_pointer_follows_the_new_layout_after_a_wheel_step() {
+    let row = |i: i32, scroll: i32| {
+        let top = TOP + i * ROW - scroll;
+        RECT { left: 250, right: 800, top, bottom: top + ROW }
+    };
+    let pointer = Some((300, TOP + ROW / 2));
+    assert!(over(&row(0, 0), pointer));
+    assert!(!over(&row(0, 2 * ROW), pointer));
+    let next = row(2, 2 * ROW);
+    assert!(over(&next, pointer));
+    assert!(!over(&next, None));
+    assert!(!over(&next, Some((next.right, next.top))));
+    assert!(!over(&next, Some((next.left, next.bottom))));
 }
 
 #[test]
@@ -115,6 +144,19 @@ fn oxid_uses_its_official_name_in_the_theme_picker() {
 }
 
 #[test]
+fn idle_dimming_controls_appear_in_theme_section() {
+    let page = unsafe { rows(0) };
+    let toggle_row = page.iter().find(|r| r.label == "Затемнять панель при простое").expect("idle dim toggle");
+    assert!(matches!(toggle_row.kind, Kind::Toggle(_)));
+    let strength_row = page.iter().find(|r| r.label == "Степень затемнения").expect("dim strength picker");
+    let Kind::Choice(strengths, _) = &strength_row.kind else { panic!("expected dim strength choices") };
+    assert_eq!(strengths, &["40 %", "50 %", "60 %", "70 %", "80 %", "90 %"]);
+    let delay_row = page.iter().find(|r| r.label == "Затемнять после ухода курсора").expect("dim delay picker");
+    let Kind::Choice(delays, _) = &delay_row.kind else { panic!("expected dim delay choices") };
+    assert_eq!(delays, &["Сразу", "0.3 с", "0.6 с", "1.5 с", "3 с"]);
+}
+
+#[test]
 fn snip_toggle_label_follows_snip_shortcut() {
     use i18n::shortcuts::{Action, MOD_CONTROL, MOD_SHIFT, NONE, Shortcut};
     let shot = Action::BarScreenshot.default();
@@ -143,4 +185,43 @@ fn screenshot_shortcut_rejects_conflicts() {
     assert_eq!(check_screenshot_shortcut(Action::BarScreenshot, Action::BarScreenshot.default(), &t, false), Ok(()));
     assert_eq!(check_screenshot_shortcut(Action::BarScreenshot, Shortcut::new(MOD_CONTROL | MOD_SHIFT, b'P' as u32), &t, false), Ok(()));
     assert!(shot_conflict_msg(Action::BarSnip).contains(Action::BarSnip.label()));
+}
+
+#[test]
+fn the_wheel_glides_to_its_place_and_stops_there() {
+    assert_eq!(glide_step(0, 0, 16), 0);
+    let first = glide_step(0, 100, 16);
+    assert!(first > 0 && first < 100); // on the way, not there at once
+    assert!(glide_step(0, 100, 32) > first); // a slower machine takes bigger steps, not more time
+    for (from, to) in [(0, 100), (900, 13), (5, 6)] {
+        let (mut at, mut frames) = (from, 0);
+        while at != to {
+            let next = glide_step(at, to, 16);
+            assert!((to - next).abs() < (to - at).abs() && (to - next).signum() * (to - at).signum() >= 0);
+            at = next;
+            frames += 1;
+        }
+        assert!(frames < 40);
+    }
+}
+
+#[test]
+fn system_icon_choices_are_in_persisted_order() {
+    let page = unsafe { rows(2) };
+    let row = page.iter().find(|r| r.label == "Системные значки").unwrap();
+    let Kind::Choice(values, _) = &row.kind else { panic!("expected system icon themes") };
+    assert_eq!(values, &["Classic", "Lucide", "Fluent", "Rounded", "ItsHover", "Compact"]);
+    assert_eq!(crate::OPTS[Opt::SystemIcons as usize].1, "topbar-system-icons.txt");
+}
+
+#[test]
+fn start_power_visibility_toggles_appear_in_buttons_section() {
+    let page = unsafe { rows(3) };
+    assert!(page.iter().any(|r| r.label == "Кнопки питания в меню Пуск" && matches!(r.kind, Kind::Head)));
+    for &id in crate::fly::base_power_order() {
+        let (_, label) = crate::fly::power_face(id);
+        let row = page.iter().find(|r| r.label == label && matches!(r.kind, Kind::Toggle(_)));
+        assert!(row.is_some(), "missing Start power toggle for id {id} ({label})");
+    }
+    assert_eq!(crate::OPTS[Opt::HideStartPower as usize].1, "topbar-hide-start-power.txt");
 }

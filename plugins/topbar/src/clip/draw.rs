@@ -7,12 +7,18 @@ pub(super) unsafe fn draw_rrect_f(dc: HDC, r: RectF, fill_col: u32, border_col: 
     if w <= 0.0 || h <= 0.0 {
         return;
     }
+    let rad = if crate::style().square() { 0.0 } else { rad };
     let mut g: *mut GpGraphics = null_mut();
     if rad <= 0.0 || GdipCreateFromHDC(dc, &mut g) != 0 || g.is_null() {
         let br = CreateSolidBrush(fill_col);
         let wr = RECT { left: r.left.round() as i32, top: r.top.round() as i32, right: r.right.round() as i32, bottom: r.bottom.round() as i32 };
         FillRect(dc, &wr, br);
         DeleteObject(br);
+        if let Some(bc) = border_col {
+            let edge = CreateSolidBrush(bc);
+            FrameRect(dc, &wr, edge);
+            DeleteObject(edge);
+        }
         return;
     }
     GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
@@ -125,10 +131,11 @@ pub(super) unsafe fn draw_selection_chrome(dc: HDC, r: Rect, accent: u32, show_h
             GdipCreateSolidFill(argb(accent, 255), &mut br_acc);
             GdipCreateSolidFill(0xFFFF_FFFF, &mut br_wht);
             if !br_acc.is_null() && !br_wht.is_null() {
+                let dot = if crate::style().square() { GdipFillRectangle } else { GdipFillEllipse };
                 for (hx, hy) in [(r.left, r.top), (r.right, r.top), (r.left, r.bottom), (r.right, r.bottom)] {
                     let (fx, fy) = (hx as f32, hy as f32);
-                    GdipFillEllipse(g, br_acc as *mut GpBrush, fx - outer_d / 2.0, fy - outer_d / 2.0, outer_d, outer_d);
-                    GdipFillEllipse(g, br_wht as *mut GpBrush, fx - inner_d / 2.0, fy - inner_d / 2.0, inner_d, inner_d);
+                    dot(g, br_acc as *mut GpBrush, fx - outer_d / 2.0, fy - outer_d / 2.0, outer_d, outer_d);
+                    dot(g, br_wht as *mut GpBrush, fx - inner_d / 2.0, fy - inner_d / 2.0, inner_d, inner_d);
                 }
             }
             if !br_acc.is_null() {
@@ -156,8 +163,8 @@ pub(super) unsafe fn draw_selection_chrome(dc: HDC, r: Rect, accent: u32, show_h
     }
 }
 
-pub(super) unsafe fn draw_stroke(dc: HDC, src: HDC, stroke: &Stroke, ox: i32, oy: i32, scale: f32) {
-    let width = (2.5 * scale).max(2.0);
+pub(super) unsafe fn draw_stroke(dc: HDC, src: HDC, stroke: &Stroke, ox: i32, oy: i32, scale: f32, ink: ink::Ink) {
+    let width = ink.width * scale;
     if let Stroke::Blur(a, b) = *stroke {
         let r = Rect::from_corners(a, b);
         let (rw, rh) = (r.w(), r.h());
@@ -180,13 +187,15 @@ pub(super) unsafe fn draw_stroke(dc: HDC, src: HDC, stroke: &Stroke, ox: i32, oy
         return;
     }
 
+    // Redactions are composited last, after any source-sampling blur.
+    if matches!(stroke, Stroke::Redact(..)) { return; }
     let mut g: *mut GpGraphics = null_mut();
     if GdipCreateFromHDC(dc, &mut g) != 0 || g.is_null() {
         return;
     }
     GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
     let mut pen: *mut GpPen = null_mut();
-    if GdipCreatePen1(argb(STROKE_COLOR, 255), width, UnitPixel, &mut pen) == 0 && !pen.is_null() {
+    if GdipCreatePen1(argb(ink.color, 255), width, UnitPixel, &mut pen) == 0 && !pen.is_null() {
         GdipSetPenStartCap(pen, LineCapRound);
         GdipSetPenEndCap(pen, LineCapRound);
         match stroke {
@@ -194,6 +203,12 @@ pub(super) unsafe fn draw_stroke(dc: HDC, src: HDC, stroke: &Stroke, ox: i32, oy
                 for seg in pts.windows(2) {
                     GdipDrawLine(g, pen, (seg[0].0 - ox) as f32, (seg[0].1 - oy) as f32, (seg[1].0 - ox) as f32, (seg[1].1 - oy) as f32);
                 }
+            }
+            Stroke::Ellipse(a, b) => {
+                let r = Rect::from_corners(*a, *b);
+                windows_sys::Win32::Graphics::GdiPlus::GdipDrawEllipse(
+                    g, pen, (r.left - ox) as f32, (r.top - oy) as f32, r.w() as f32, r.h() as f32,
+                );
             }
             Stroke::Rect(a, b) => {
                 let r = Rect::from_corners(*a, *b);
@@ -210,7 +225,7 @@ pub(super) unsafe fn draw_stroke(dc: HDC, src: HDC, stroke: &Stroke, ox: i32, oy
                 GdipDrawLine(g, pen, bx, by, w1.0, w1.1);
                 GdipDrawLine(g, pen, bx, by, w2.0, w2.1);
             }
-            Stroke::Blur(_, _) => {}
+            Stroke::Blur(_, _) | Stroke::Redact(..) => {}
         }
         GdipDeletePen(pen);
     }
@@ -223,13 +238,20 @@ pub(super) fn current_top_bar(s: &St) -> TopBarLayout {
     s.top_bar.offset_y(dy)
 }
 
+/// Where the selection's toolbar and size may go: its own monitor, as the virtual screen has corners no monitor shows. And
+/// what they keep clear of: the top bar where it is, else nothing but the edge.
+pub(super) fn sel_bounds(s: &St, sel: Rect) -> (Rect, Rect) {
+    let m = super::scroll::monitor(s, sel);
+    (m, if s.top_bar.bar.intersects(m) { s.top_bar.bar } else { Rect { right: m.left, bottom: m.top, ..m } })
+}
+
 pub(super) fn current_sel_bar(s: &St) -> Option<SelBarLayout> {
     let sel = s.sel?;
     if s.drag.is_some() || sel.w() < 12 || sel.h() < 12 {
         return None;
     }
-    let bounds = Rect { left: 0, top: 0, right: s.w, bottom: s.h };
-    let sb = ui::sel_bar_layout(sel, bounds, s.top_bar.bar, s.video, !s.strokes.is_empty(), s.scale);
+    let (bounds, top_bar) = sel_bounds(s, sel);
+    let sb = ui::selection_layout(sel, bounds, top_bar, s.video, !s.strokes.is_empty(), s.scale, &s.toolbar);
     let dy = if let Some(at) = s.sel_bar_at {
         let elapsed = at.elapsed().as_secs_f32() * 1000.0;
         let dist = (10.0 * s.scale).round() as i32;

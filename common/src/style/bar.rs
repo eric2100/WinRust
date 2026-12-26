@@ -1,5 +1,5 @@
 //! Taskbar placement, sizing, opacity, auto-hide, and Alt+Tab monitor preferences.
-use super::{CachedU8, Flag, Style, style, windows_looks};
+use super::{CachedU8, Flag, Style, bar_style, windows_looks};
 use std::io;
 
 pub const OPACITIES: [u8; 6] = [100, 85, 70, 55, 40, 0];
@@ -55,7 +55,7 @@ static ALIGN_LEFT: Flag = Flag::new("align-left.txt");
 /// Start and the pinned apps sit at the bar's left end, like Windows 10. The file says 1 or 0; without it the bar looks like the
 /// Windows it runs on: left on 10, centered on 11. Re-read once a second.
 pub fn align_left() -> bool {
-    if style() == Style::Win7 {
+    if bar_style() == Style::Win7 {
         return true; // the Windows 7 style always runs from the left corner
     }
     ALIGN_LEFT.get(|| !crate::win11())
@@ -85,7 +85,7 @@ static START_LEFT: Flag = Flag::new("start-left.txt");
 
 /// Start (Windows) button sits at the bar's far left end next to the gear, even when app buttons stay centered. Re-read once a second.
 pub fn start_left() -> bool {
-    if style() == Style::Win7 {
+    if bar_style() == Style::Win7 {
         return true; // in the Windows 7 style Start sits in the left corner, as on Windows 7
     }
     START_LEFT.get(|| false)
@@ -129,18 +129,23 @@ impl Side {
 
 static SIDE: CachedU8 = CachedU8::new("side.txt", 0);
 
+/// The code of a chosen edge. 0 = none chosen: the bottom, except in the tiling style (see `tiling_top`).
 fn side_code(s: Side) -> u8 {
     match s {
-        Side::Bottom => 0,
         Side::Left => 1,
         Side::Right => 2,
         Side::Top => 3,
+        Side::Bottom => 4,
     }
+}
+
+fn saved_side(text: Option<&str>) -> u8 {
+    text.map(|s| (Side::parse(s), s.trim())).filter(|(side, s)| side.name().eq_ignore_ascii_case(s)).map_or(0, |(side, _)| side_code(side))
 }
 
 /// The bar's edge (bottom unless %ProgramData%\WinRust\side.txt names another edge). Re-read once a second.
 pub fn side() -> Side {
-    match SIDE.get(|s| s.map_or(0, |s| side_code(Side::parse(&s)))) {
+    match SIDE.get(|s| saved_side(s.as_deref())) {
         1 => Side::Left,
         2 => Side::Right,
         3 => Side::Top,
@@ -156,6 +161,19 @@ pub fn set_side(s: Side) {
     let _ = try_set_side(s);
 }
 
+/// Back to no chosen edge. The file is emptied, not deleted: users may only write it.
+pub fn reset_side() {
+    let _ = SIDE.set(0, "");
+}
+
+/// The tiling style's strip sits at the top until an edge is chosen; a chosen bottom counts too (#1745).
+pub fn tiling_top() -> bool {
+    tiling_top_of(bar_style(), SIDE.get(|s| saved_side(s.as_deref())))
+}
+
+fn tiling_top_of(style: Style, side: u8) -> bool {
+    style == Style::Tiling && side == 0
+}
 
 static OPACITY: CachedU8 = CachedU8::new("bar-opacity.txt", 100);
 
@@ -244,4 +262,22 @@ pub(super) fn invalidate_opacity() {
 
 pub(super) fn clear_tray_all() {
     TRAY_ALL.clear();
+}
+
+#[cfg(test)]
+mod side_tests {
+    use super::*;
+
+    #[test]
+    fn tiling_is_at_the_top_until_an_edge_is_chosen() {
+        for unset in [None, Some(""), Some("unknown")] {
+            assert!(tiling_top_of(Style::Tiling, saved_side(unset)), "{unset:?}");
+            assert!(!tiling_top_of(Style::Normal, saved_side(unset)), "{unset:?}");
+        }
+        for side in SIDES {
+            assert_eq!(saved_side(Some(side.name())), side_code(side));
+            assert!(!tiling_top_of(Style::Tiling, saved_side(Some(side.name()))), "{side:?}");
+        }
+        assert_eq!(saved_side(Some(" Bottom\r\n")), side_code(Side::Bottom));
+    }
 }

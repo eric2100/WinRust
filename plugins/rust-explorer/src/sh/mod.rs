@@ -4,18 +4,18 @@ use std::ffi::c_void;
 use std::path::PathBuf;
 use windows::{core::*, Win32::{Foundation::*, System::{Com::*, Ole::*}, UI::Shell::*}};
 
-#[path = "../menu_text.rs"]
 pub(crate) mod menu_text;
-#[path = "../menu_native.rs"]
 pub(crate) mod native;
 mod portable;
 #[allow(clippy::duplicate_mod)]
 mod fileop;
+mod rename_sink;
 mod clip;
 #[allow(clippy::duplicate_mod)]
 mod menu_util;
 #[allow(clippy::duplicate_mod)]
 mod menu;
+mod bg_menu;
 mod drop_util;
 mod drop;
 mod tab_drop;
@@ -27,19 +27,20 @@ pub use fileop::{paste_items, fileop, move_as, copy_as, delete_recycle, rename};
 #[cfg(test)]
 pub use fileop::test_provider_conflicts;
 
-pub use clip::{start_thumbs, image, pad_group, clip_set, can_paste, can_paste_link, clip_get, clip_clear, clip_text, data_object_for};
+pub use clip::{start_thumbs, image, pad_group, clip_set, has_files, can_paste, can_paste_link, clip_get, clip_clear, clip_text, clip_text_get, data_object_for, when_free};
 
 pub use menu_util::{menu_msg, MenuChoice};
 #[cfg(test)]
 pub(crate) use menu_util::system_zip_name;
 pub(crate) use menu_util::{strip_system_zip, top_windows, keep_on_screen};
 
-pub use menu::{show, show_quick};
+pub use menu::{show, show_quick, is_busy};
 pub(crate) use menu::{QuickState, menu_settings};
+pub use bg_menu::show_folder_bg;
 #[cfg(test)]
 pub use menu::menu_dump;
 
-pub use drop_util::{drag, takes_files, open_with_files, create_shortcut};
+pub use drop_util::{drag, takes_files, open_with_files, create_shortcut, write_shortcut};
 pub use drop::register_drop;
 pub use tab_drop::register_tab_drop;
 
@@ -155,4 +156,3 @@ pub fn known_dir(id: &GUID) -> Option<PathBuf> {
 }
 
 pub fn init() { unsafe { let _ = OleInitialize(None); } }
-

@@ -10,7 +10,7 @@ pub const SHARED_FILES: &[&str] = &[
     "style.txt", "colors.txt", "side.txt", "autohide.txt", "bar-size.txt", "icon-size.txt",
     "bar-opacity.txt", "align-left.txt", "start-left.txt", "floating.txt", "themes.txt",
     "lang.txt", "glass.txt", "dock-apps.txt", "oxid-welcome.txt", "icons.txt",
-    "windows-looks.txt", "tray-all.txt", "alttab-monitor.txt", "ui-font.txt",
+    "windows-looks.txt", "tray-all.txt", "alttab-monitor.txt", "ui-font.txt", "corners.txt",
 ];
 
 /// %ProgramData%\WinRust, where shared look and bar settings live.
@@ -29,6 +29,15 @@ pub(super) fn read_file_in(dir: Option<&Path>, name: &str) -> Option<String> {
 
 pub(crate) fn read_file(name: &str) -> Option<String> {
     read_file_in(data_dir().as_deref(), name)
+}
+
+/// The file's text, "" when there is no file. Any other error is returned: a caller that writes the file back must not
+/// take a file it could not read (saved as UTF-16, locked) for an empty one.
+pub fn read_or_missing(path: &Path) -> io::Result<String> {
+    match std::fs::read_to_string(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+        r => r,
+    }
 }
 
 #[cfg(windows)]
@@ -101,7 +110,7 @@ pub(super) fn rename_or_cleanup(tmp: &Path, target: &Path) -> io::Result<()> {
 }
 
 /// Writes `bytes` to `path` via a unique sibling temp file and replaces it atomically with `rename`.
-pub(crate) fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let (dir, name) = split_atomic_target(path)?;
     if path.parent().is_some_and(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)?;

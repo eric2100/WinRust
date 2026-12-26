@@ -6,11 +6,90 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_LWIN, VK_RWIN};
 
 #[test]
 fn touchpad_search_tap_is_win_ctrl_shift_only() {
-    assert!(touchpad_search_tap(true, true, true, false));
-    assert!(!touchpad_search_tap(true, true, true, true));
-    assert!(!touchpad_search_tap(false, true, true, false));
-    assert!(!touchpad_search_tap(true, false, true, false));
-    assert!(!touchpad_search_tap(true, true, false, false));
+    use super::sc::{MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN};
+    assert!(touchpad_search_tap(MOD_WIN | MOD_CONTROL | MOD_SHIFT));
+    assert!(!touchpad_search_tap(MOD_WIN | MOD_CONTROL | MOD_SHIFT | MOD_ALT));
+    assert!(!touchpad_search_tap(MOD_CONTROL | MOD_SHIFT));
+    assert!(!touchpad_search_tap(MOD_WIN | MOD_SHIFT));
+    assert!(!touchpad_search_tap(MOD_WIN | MOD_CONTROL));
+}
+
+#[test]
+fn match_touchpad_gesture_classifies_injected_chords_and_guards() {
+    use super::{VK_F22, VK_LEFT, VK_RIGHT, VK_TAB};
+    use super::hook_match::{TouchpadGesture, match_touchpad_gesture};
+    use super::sc::{MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN};
+
+    // 3/4-finger tap: Win+Ctrl+Shift+F22 -> Search regardless of Explorer state
+    let search_mods = MOD_WIN | MOD_CONTROL | MOD_SHIFT;
+    assert_eq!(match_touchpad_gesture(VK_F22 as u32, search_mods, false, true, false), Some(TouchpadGesture::Search));
+    assert_eq!(match_touchpad_gesture(VK_F22 as u32, search_mods, false, false, false), Some(TouchpadGesture::Search));
+    assert_eq!(match_touchpad_gesture(VK_F22 as u32, MOD_WIN | MOD_SHIFT, false, false, false), None);
+    assert_eq!(match_touchpad_gesture(VK_F22 as u32, search_mods | MOD_ALT, false, false, false), None);
+
+    // 3/4-finger swipe down: Win+D -> ShowDesktop (both with and without Explorer; extra mods excluded)
+    assert_eq!(match_touchpad_gesture(b'D' as u32, MOD_WIN, false, true, false), Some(TouchpadGesture::ShowDesktop));
+    assert_eq!(match_touchpad_gesture(b'D' as u32, MOD_WIN, false, false, false), Some(TouchpadGesture::ShowDesktop));
+    assert_eq!(match_touchpad_gesture(b'D' as u32, MOD_WIN | MOD_CONTROL, false, false, false), None);
+    assert_eq!(match_touchpad_gesture(b'D' as u32, MOD_WIN | MOD_SHIFT, false, false, false), None);
+    assert_eq!(match_touchpad_gesture(b'D' as u32, MOD_WIN | MOD_ALT, false, false, false), None);
+    assert_eq!(match_touchpad_gesture(b'D' as u32, 0, false, false, false), None);
+
+    // 3/4-finger swipe up: Win+Tab -> TaskView only when Explorer is absent
+    assert_eq!(match_touchpad_gesture(VK_TAB as u32, MOD_WIN, false, false, false), Some(TouchpadGesture::TaskView));
+    assert_eq!(match_touchpad_gesture(VK_TAB as u32, MOD_WIN, false, true, false), None);
+    assert_eq!(match_touchpad_gesture(VK_TAB as u32, MOD_WIN | MOD_SHIFT, false, false, false), None);
+    assert_eq!(match_touchpad_gesture(VK_TAB as u32, MOD_WIN | MOD_CONTROL, false, false, false), None);
+    assert_eq!(match_touchpad_gesture(VK_TAB as u32, MOD_ALT, false, false, false), None);
+
+    // 4-finger swipe left/right (virtual desktops) stays untouched
+    assert_eq!(match_touchpad_gesture(VK_LEFT as u32, MOD_WIN | MOD_CONTROL, false, false, false), None);
+    assert_eq!(match_touchpad_gesture(VK_RIGHT as u32, MOD_WIN | MOD_CONTROL, false, false, false), None);
+
+    // Remote desktop / VM foreground and own SendInput probe never hijack gestures
+    for (vk, mods) in [(VK_F22 as u32, search_mods), (b'D' as u32, MOD_WIN), (VK_TAB as u32, MOD_WIN)] {
+        assert_eq!(match_touchpad_gesture(vk, mods, true, false, false), None);
+        assert_eq!(match_touchpad_gesture(vk, mods, false, false, true), None);
+    }
+}
+
+#[test]
+fn injected_gesture_step_suppresses_repeats_and_handles_out_of_order_releases() {
+    use super::VK_TAB;
+    use super::hook_match::{InjectedAction, TouchpadGesture, match_touchpad_gesture, step_injected_gesture};
+    use super::sc::MOD_WIN;
+    use std::sync::atomic::AtomicU32;
+
+    let swallowed = AtomicU32::new(0);
+    let mask_win = AtomicBool::new(false);
+    let step = |vk: u32, down: bool, mods: u32, explorer_up: bool| {
+        let g = match_touchpad_gesture(vk, mods, false, explorer_up, false);
+        step_injected_gesture(&swallowed, &mask_win, vk, down, g)
+    };
+
+    // Normal swipe down with auto-repeat: triggers once, swallows repeat and key-up, masks Win release
+    assert_eq!(step(VK_LWIN as u32, true, 0, true), InjectedAction::Pass);
+    assert_eq!(step(b'D' as u32, true, MOD_WIN, true), InjectedAction::Trigger(TouchpadGesture::ShowDesktop));
+    assert_eq!(step(b'D' as u32, true, MOD_WIN, true), InjectedAction::Swallow);
+    assert_eq!(step(b'D' as u32, false, MOD_WIN, true), InjectedAction::Swallow);
+    assert_eq!(step(VK_LWIN as u32, false, 0, true), InjectedAction::MaskWinRelease);
+    // Synthetic Win release from masked_release passes through without looping
+    assert_eq!(step(VK_LWIN as u32, false, 0, true), InjectedAction::Pass);
+
+    // Out-of-order release: Win up arrives before D up, yet D up is still swallowed
+    assert_eq!(step(VK_LWIN as u32, true, 0, false), InjectedAction::Pass);
+    assert_eq!(step(b'D' as u32, true, MOD_WIN, false), InjectedAction::Trigger(TouchpadGesture::ShowDesktop));
+    assert_eq!(step(VK_LWIN as u32, false, 0, false), InjectedAction::MaskWinRelease);
+    assert_eq!(step(b'D' as u32, false, 0, false), InjectedAction::Swallow);
+    assert_eq!(step(b'D' as u32, false, 0, false), InjectedAction::Pass);
+
+    // Lost key-up followed by a new swipe: Win down resets stale swallowed key so the next swipe fires
+    assert_eq!(step(VK_LWIN as u32, true, 0, false), InjectedAction::Pass);
+    assert_eq!(step(VK_TAB as u32, true, MOD_WIN, false), InjectedAction::Trigger(TouchpadGesture::TaskView));
+    assert_eq!(step(VK_LWIN as u32, true, 0, false), InjectedAction::Pass);
+    assert_eq!(step(VK_TAB as u32, true, MOD_WIN, false), InjectedAction::Trigger(TouchpadGesture::TaskView));
+    assert_eq!(step(VK_TAB as u32, false, MOD_WIN, false), InjectedAction::Swallow);
+    assert_eq!(step(VK_LWIN as u32, false, 0, false), InjectedAction::MaskWinRelease);
 }
 
 #[test]
@@ -134,31 +213,34 @@ fn emoji_and_win_q_fallbacks_respect_remaps_and_disables() {
     let semi = VK_OEM_1 as u32;
 
     // Defaults trigger when Explorer is down, defer to Explorer when up
-    assert!(matches_emoji_hook(&t, MOD_WIN, dot, false));
-    assert!(matches_emoji_hook(&t, MOD_WIN, semi, false));
-    assert!(!matches_emoji_hook(&t, MOD_WIN, dot, true));
-    assert!(!matches_emoji_hook(&t, MOD_WIN, semi, true));
+    assert!(matches_emoji_hook(&t, MOD_WIN, dot, false, false));
+    assert!(matches_emoji_hook(&t, MOD_WIN, semi, false, false));
+    assert!(!matches_emoji_hook(&t, MOD_WIN, dot, true, false));
+    assert!(!matches_emoji_hook(&t, MOD_WIN, semi, true, false));
+    assert!(!matches_emoji_hook(&t, MOD_WIN, dot, false, true));
+    assert!(!matches_emoji_hook(&t, MOD_WIN, semi, false, true));
     assert!(matches_win_q_fallback(&t, MOD_WIN, 0x51));
 
     // Remapping BarEmoji takes over even while Explorer runs, and stops Win+; fallback
     let mut custom = t;
     let alt_emoji = Shortcut::new(MOD_CONTROL | MOD_SHIFT, b'E' as u32);
     custom[Action::BarEmoji as usize] = alt_emoji;
-    assert!(matches_emoji_hook(&custom, MOD_CONTROL | MOD_SHIFT, b'E' as u32, true));
-    assert!(!matches_emoji_hook(&custom, MOD_WIN, dot, false));
-    assert!(!matches_emoji_hook(&custom, MOD_WIN, semi, false));
+    assert!(matches_emoji_hook(&custom, MOD_CONTROL | MOD_SHIFT, b'E' as u32, true, false));
+    assert!(!matches_emoji_hook(&custom, MOD_CONTROL | MOD_SHIFT, b'E' as u32, true, true));
+    assert!(!matches_emoji_hook(&custom, MOD_WIN, dot, false, false));
+    assert!(!matches_emoji_hook(&custom, MOD_WIN, semi, false, false));
 
     // Disabling BarEmoji disables both Win+. and Win+;
     let mut off = t;
     off[Action::BarEmoji as usize] = NONE;
-    assert!(!matches_emoji_hook(&off, MOD_WIN, dot, false));
-    assert!(!matches_emoji_hook(&off, MOD_WIN, semi, false));
+    assert!(!matches_emoji_hook(&off, MOD_WIN, dot, false, false));
+    assert!(!matches_emoji_hook(&off, MOD_WIN, semi, false, false));
 
     // Binding another global action to Win+; suppresses the Win+; fallback
     let mut semi_taken = t;
     semi_taken[Action::BarClip as usize] = Shortcut::new(MOD_WIN, semi);
-    assert!(matches_emoji_hook(&semi_taken, MOD_WIN, dot, false));
-    assert!(!matches_emoji_hook(&semi_taken, MOD_WIN, semi, false));
+    assert!(matches_emoji_hook(&semi_taken, MOD_WIN, dot, false, false));
+    assert!(!matches_emoji_hook(&semi_taken, MOD_WIN, semi, false, false));
 
     // Disabling SearchWinS or binding another global action to Win+Q suppresses the fallback
     let mut search_off = t;
@@ -270,6 +352,9 @@ fn lock_key_repeat_and_release_do_not_retrigger() {
     assert!(lock_pressed(&num, true));
     assert!(!lock_pressed(&num, true));
     assert!(lock_pressed(&caps, true));
+    let scroll = AtomicBool::new(false);
+    assert!(lock_pressed(&scroll, true));
+    assert!(!lock_pressed(&scroll, true));
     assert!(!lock_pressed(&num, false));
     assert!(lock_pressed(&num, true));
 }

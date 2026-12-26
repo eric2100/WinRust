@@ -170,6 +170,20 @@ mod fly_tests {
     }
 
     #[test]
+    fn a_row_of_two_lines_is_taller_and_the_others_keep_their_height() {
+        use super::{menu_rows, MItem, MHEAD, MITEMS, MSUB};
+        MHEAD.set(None);
+        let two = || MItem::new("English").two_lines("US".into(), std::ptr::null_mut(), ("ENG".into(), String::new()));
+        MITEMS.set(vec![two(), two(), MItem::new("Settings").sep()]);
+        let (rows, h) = menu_rows();
+        let height = |i: usize| rows[i].1 - rows[i].0;
+        assert_eq!((height(0), height(1)), (height(2) + MSUB, height(2) + MSUB));
+        assert_eq!(rows[1].0, rows[0].1, "no gap between rows");
+        assert!(rows[2].0 > rows[1].1 && h > rows[2].1, "the separator's room, then the panel's foot");
+        MITEMS.set(Vec::new());
+    }
+
+    #[test]
     fn dismissing_a_menu_drops_its_launcher_and_picking_runs_once() {
         use super::{close, pick_menu, MPICK};
         use std::rc::Rc;
@@ -222,17 +236,23 @@ mod fly_tests {
             let hwnd = CreateWindowExW(WS_EX_NOACTIVATE, wide("STATIC").as_ptr(), null(), WS_POPUP | WS_VISIBLE, -32000, -32000, 100, 100, null_mut(), null_mut(), GetModuleHandleW(null()), null());
             assert!(!hwnd.is_null());
             FH.set(hwnd);
+            reset_start_wheel();
             FLY.set(Some(Kind::Quick));
-            SCROLL_Y.set(80);
+            SCROLL_Y.set(START_WHEEL_STEP_PX);
             ValidateRect(hwnd, null());
             proc(hwnd, WM_MOUSEWHEEL, 120 << 16, 0);
-            assert_eq!(SCROLL_Y.get(), 80);
+            assert_eq!(SCROLL_Y.get(), START_WHEEL_STEP_PX);
             assert_eq!(GetUpdateRect(hwnd, null_mut(), 0), 0);
 
             FLY.set(Some(Kind::Start));
+            proc(hwnd, WM_MOUSEWHEEL, 10 << 16, 0);
+            assert_eq!(SCROLL_Y.get(), START_WHEEL_STEP_PX - 5);
+            assert_ne!(GetUpdateRect(hwnd, null_mut(), 0), 0);
+            ValidateRect(hwnd, null());
             proc(hwnd, WM_MOUSEWHEEL, 120 << 16, 0);
             assert_eq!(SCROLL_Y.get(), 0);
             assert_ne!(GetUpdateRect(hwnd, null_mut(), 0), 0);
+            reset_start_wheel();
             FH.set(null_mut());
             FLY.set(None);
             DestroyWindow(hwnd);
@@ -293,14 +313,41 @@ mod tile_tests {
 
     #[test]
     fn saved_order_survives_junk_and_moves() {
-        assert_eq!(parse_order(""), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
-        assert_eq!(parse_order("2 2 99 x 0"), [2, 0, 1, 3, 4, 5, 6, 7, 8, 9, 10]);
+        assert_eq!(parse_order(""), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+        assert_eq!(parse_order("2 2 99 x 0"), [2, 0, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
         // an order saved before the VPN tile came keeps its places, the newer tiles last
-        assert_eq!(parse_order("8 7 6 5 4 3 2 1 0"), [8, 7, 6, 5, 4, 3, 2, 1, 0, 9, 10]);
+        assert_eq!(parse_order("8 7 6 5 4 3 2 1 0"), [8, 7, 6, 5, 4, 3, 2, 1, 0, 9, 10, 11]);
         let o = parse_order("");
-        assert_eq!(moved(o, 0, 2), [1, 2, 0, 3, 4, 5, 6, 7, 8, 9, 10]);
-        assert_eq!(moved(o, 8, 0), [8, 0, 1, 2, 3, 4, 5, 6, 7, 9, 10]);
+        assert_eq!(moved(o, 0, 2), [1, 2, 0, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+        assert_eq!(moved(o, 8, 0), [8, 0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11]);
         assert_eq!(moved(o, 4, 4), o);
+    }
+
+    static POWER_OPT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct HideStartPowerGuard {
+        prev: u32,
+    }
+    impl HideStartPowerGuard {
+        fn set(mask: u32) -> Self {
+            let slot = &crate::opt_vals()[crate::Opt::HideStartPower as usize];
+            Self { prev: slot.swap(mask, Relaxed) }
+        }
+    }
+    impl Drop for HideStartPowerGuard {
+        fn drop(&mut self) {
+            crate::opt_vals()[crate::Opt::HideStartPower as usize].store(self.prev, Relaxed);
+        }
+    }
+
+    #[test]
+    fn fly_glass_is_disabled_for_win7_start_only() {
+        assert!(!fly_glass_of(false, Kind::Start, false));
+        assert!(!fly_glass_of(false, Kind::Start, true));
+        assert!(fly_glass_of(true, Kind::Start, false));
+        assert!(!fly_glass_of(true, Kind::Start, true));
+        assert!(fly_glass_of(true, Kind::Quick, true));
+        assert!(fly_glass_of(true, Kind::Cal, true));
     }
 
     #[test]
@@ -309,11 +356,13 @@ mod tile_tests {
         if crate::mac() {
             return; // that style arms the button instead of asking
         }
-        if crate::win7() {
-            return; // the Win7 style keeps power actions behind its power menu
+        if crate::start_win7() {
+            return; // the two-column Win7 Start layout keeps power actions behind its power menu
         }
+        let _lock = POWER_OPT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = HideStartPowerGuard::set(0);
         CONFIRM.set(-1);
-        for &p in power_order() {
+        for p in power_order() {
             let at = |a| rects(Kind::Start).into_iter().find(|&(_, v)| v == a).unwrap().0;
             let icon = at(Act::Power(p));
             // Only dispatch the icon and Cancel. Never execute the action under test.
@@ -329,26 +378,102 @@ mod tile_tests {
     }
 
     #[test]
+    fn sign_out_is_offered_with_its_own_labels_and_glyph() {
+        use super::{power_face, power_order};
+        let _lock = POWER_OPT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = HideStartPowerGuard::set(0);
+        assert!(power_order().contains(&5));
+        let (glyph, label) = power_face(5);
+        assert!(!glyph.is_empty() && !label.is_empty());
+        for p in 0..=4u8 {
+            assert_ne!(power_face(p).1, label);
+            assert_ne!(crate::power_question(p), crate::power_question(5));
+            assert_ne!(crate::power_verb(p), crate::power_verb(5));
+        }
+    }
+
+    #[test]
+    fn switch_user_is_offered_only_with_other_accounts() {
+        assert_eq!(crate::start_power(true, true), [0, 6, 5, 1, 4, 2, 3]);
+        assert_eq!(crate::start_power(false, false), [0, 5, 1, 2, 3]);
+        for p in 0..=5u8 {
+            assert_ne!(super::power_face(p), super::power_face(6));
+            assert_ne!(crate::power_question(p), crate::power_question(6));
+            assert_ne!(crate::power_verb(p), crate::power_verb(6));
+        }
+    }
+
+    #[test]
+    fn start_power_visibility_bitmask_updates_rects_and_handles_empty() {
+        use super::{Act, CONFIRM, POWER_MENU, base_power_order, power_order, power_rects, rects, win7};
+        let _lock = POWER_OPT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = HideStartPowerGuard::set(0);
+        let slot = &crate::opt_vals()[crate::Opt::HideStartPower as usize];
+        let prev_confirm = CONFIRM.replace(-1);
+        let prev_menu = POWER_MENU.replace(false);
+
+        // Hide Lock (0) and Sign out (5); remaining supported buttons stay visible.
+        let mask = (1u32 << 0) | (1u32 << 5);
+        slot.store(mask, Relaxed);
+        let filtered = power_order();
+        assert!(!filtered.contains(&0) && !filtered.contains(&5));
+        assert_eq!(filtered, crate::visible_start_power(base_power_order(), mask));
+        let (w, h) = super::size(Kind::Start);
+        let prects = power_rects(w, h);
+        assert_eq!(prects.len(), filtered.len());
+        assert!(prects.iter().all(|(rc, _)| rc.right > rc.left && rc.bottom > rc.top));
+        assert_eq!(win7::power_menu_rows(w, h, filtered.len()), filtered.len().min(win7::power_menu_rows(w, h, 16)));
+
+        // Hide every button: 0 visible buttons must produce valid geometry and no panics.
+        slot.store(u32::MAX, Relaxed);
+        assert!(power_order().is_empty());
+        assert!(power_rects(w, h).is_empty());
+        assert_eq!(win7::power_menu_rows(w, h, 0), 0);
+        POWER_MENU.set(true);
+        let start_rects = rects(Kind::Start);
+        assert!(start_rects.iter().all(|(rc, _)| rc.right > rc.left && rc.bottom > rc.top));
+        if !crate::win7() {
+            assert!(!start_rects.iter().any(|(_, a)| matches!(a, Act::Power(_))));
+        } else {
+            assert!(!start_rects.iter().any(|(_, a)| *a == Act::PowerMenuClose));
+        }
+
+        POWER_MENU.set(prev_menu);
+        CONFIRM.set(prev_confirm);
+    }
+
+    #[test]
     fn visible_order_hides_missing_radios_and_preserves_saved_order() {
         let base = parse_order("");
         let none = TileCaps { wifi: false, bluetooth: false, airplane: false, hotspot: false, vpn: false };
         let vis = visible_order(base, none);
-        assert_eq!(vis, vec![3, 4, 5, 7, 8, 10]);
-        assert_eq!(tile_rows_for(vis.len()), 2);
+        assert_eq!(vis, vec![3, 4, 5, 7, 8, 10, 11]);
+        assert_eq!(tile_rows_for(vis.len()), 3);
         // Reordering visible tiles preserves hidden IDs so plugging in a USB adapter restores them.
         let reordered = moved(base, 8, 3);
-        assert_eq!(visible_order(reordered, none), vec![8, 3, 4, 5, 7, 10]);
-        assert_eq!(visible_order(reordered, TileCaps { wifi: true, bluetooth: false, airplane: true, hotspot: true, vpn: false }), vec![0, 2, 8, 3, 4, 5, 6, 7, 10]);
+        assert_eq!(visible_order(reordered, none), vec![8, 3, 4, 5, 7, 10, 11]);
+        assert_eq!(visible_order(reordered, TileCaps { wifi: true, bluetooth: false, airplane: true, hotspot: true, vpn: false }), vec![0, 2, 8, 3, 4, 5, 6, 7, 10, 11]);
         // the VPN tile shows only where there is a VPN to switch
-        assert_eq!(visible_order(base, TileCaps { wifi: true, bluetooth: true, airplane: true, hotspot: true, vpn: true }), (0..11).collect::<Vec<u8>>());
+        assert_eq!(visible_order(base, TileCaps { wifi: true, bluetooth: true, airplane: true, hotspot: true, vpn: true }), (0..12).collect::<Vec<u8>>());
         assert_eq!(tile_rows_for(10), 4);
         assert_eq!(tile_rows_for(9), 3);
+        // the glass panel: four wide ones, the rest round, five a row
+        assert_eq!([3, 9, 10, 11].map(round_rows), [1, 1, 2, 2]);
     }
 }
 
 #[cfg(test)]
 mod flyout_pos_tests {
-    use super::{Kind, flyout_x};
+    use super::{Kind, flyout_x, over_bar_x};
+
+    #[test]
+    fn start_opens_over_its_button_on_another_monitors_dock() {
+        assert_eq!(over_bar_x(Kind::Start, (-1410, -510), 640, true, 8), -1410);
+        assert_eq!(over_bar_x(Kind::Start, (-1920, 0), 640, false, 8), -1280); // the plain bar: its buttons are in the middle
+        assert_eq!(over_bar_x(Kind::Cal, (-1410, -510), 330, true, 8), -848);
+        // the plain bar with its buttons at the left (#2481): from its edge, `place_at_bar` adds the margin
+        assert_eq!(over_bar_x(Kind::Start, (-1920, 0), 640, true, 8), -1920);
+    }
 
     #[test]
     fn flyouts_align_with_full_width_dock_and_fitted_bars() {
@@ -384,6 +509,16 @@ mod flyout_pos_tests {
     }
 
     #[test]
+    fn start_opens_level_with_its_button_on_a_side_bar() {
+        use super::side_start_y;
+        assert_eq!(side_start_y(50, 640, 0, 1080, 8), 50); // the button at the top
+        assert_eq!(side_start_y(4, 640, 0, 1080, 8), 8);
+        assert_eq!(side_start_y(700, 640, 0, 1080, 8), 432); // whole on the screen: up to its bottom edge
+        assert_eq!(side_start_y(-1030, 640, -1080, 0, 8), -1030); // a monitor above the primary one
+        assert_eq!(side_start_y(50, 900, 0, 768, 8), 8); // taller than the screen: its top stays on it
+    }
+
+    #[test]
     fn map_coord_translates_virtualized_coords_after_scale_change() {
         use super::map_coord;
         // Scale unchanged: identity
@@ -406,7 +541,7 @@ mod disconnect_tests {
     use super::*;
 
     fn net(ssid: &str, connected: bool, g: u128) -> Net {
-        Net { ssid: ssid.into(), raw: ssid.as_bytes().to_vec(), q: 3, secure: true, profile: Some(ssid.into()), connected, auth: 8, g: windows_sys::core::GUID::from_u128(g) }
+        Net { ssid: ssid.into(), raw: ssid.as_bytes().to_vec(), q: 3, secure: true, profile: Some(ssid.into()), connected, auth: 8, g: windows_sys::core::GUID::from_u128(g), adapter: String::new(), ways: vec![], conn: None }
     }
 
     #[test]
@@ -418,5 +553,22 @@ mod disconnect_tests {
         assert_eq!(disconnect_target(&nets, 0).map(|g| g.data1), Some(0x1111_1111));
         assert_eq!(disconnect_target(&nets, 1).map(|g| g.data1), Some(0x2222_2222));
         assert_eq!(disconnect_target(&nets, 2).map(|g| g.data1), None);
+    }
+
+    #[test]
+    fn wifi_scan_rect_follows_radio_state_when_disconnected() {
+        let prev_wifi = WIFI.replace(-1);
+        let prev_nets = NETS.replace(Vec::new());
+        let prev_radio = wlan_radio_on();
+        let has_scan = || rects(Kind::Wifi).iter().any(|(_, a)| *a == Act::WifiScan);
+        set_wlan_radio(Some(true));
+        assert!(wifi_on(), "Wi-Fi ON-but-disconnected with empty NETS must report on");
+        assert!(has_scan(), "manual scan button must be clickable when Wi-Fi radio is on");
+        set_wlan_radio(Some(false));
+        assert!(!wifi_on(), "Wi-Fi OFF with empty NETS must report off");
+        assert!(!has_scan(), "manual scan button must be hidden when Wi-Fi radio is off");
+        set_wlan_radio(prev_radio);
+        NETS.set(prev_nets);
+        WIFI.set(prev_wifi);
     }
 }

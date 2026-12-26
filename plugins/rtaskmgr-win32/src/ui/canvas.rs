@@ -41,6 +41,7 @@ impl<'a> G<'a> {
     }
 
     pub fn round(&self, r: R, radius: i32, fill: Option<Rgb>, border: Option<Rgb>) {
+        let corner = if winrust_common::style::style().square() { 0 } else { radius };
         unsafe {
             let brush: HBRUSH = match fill {
                 Some(c) => CreateSolidBrush(c.c()),
@@ -51,7 +52,7 @@ impl<'a> G<'a> {
                 None => GetStockObject(NULL_PEN as i32) as _,
             };
             let (ob, op) = (SelectObject(self.dc, brush as HGDIOBJ), SelectObject(self.dc, pen as HGDIOBJ));
-            RoundRect(self.dc, r.l, r.t, r.r + 1, r.b + 1, radius * 2, radius * 2);
+            RoundRect(self.dc, r.l, r.t, r.r + 1, r.b + 1, corner * 2, corner * 2);
             SelectObject(self.dc, ob);
             SelectObject(self.dc, op);
             if fill.is_some() {
@@ -59,6 +60,10 @@ impl<'a> G<'a> {
             }
             if border.is_some() {
                 DeleteObject(pen as HGDIOBJ);
+            }
+            if let Some(c) = fill {
+                let rc = windows_sys::Win32::Foundation::RECT { left: r.l, top: r.t, right: r.r, bottom: r.b };
+                winrust_common::style::finish(self.dc as _, rc, c.c(), radius * 2);
             }
         }
     }
@@ -91,20 +96,20 @@ impl<'a> G<'a> {
         self.text_in(r, s, f, c, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS)
     }
 
-    /// Высота текста с переносом по словам при заданной ширине.
+    /// Высота текста с переносом по словам при заданной ширине; слово длиннее строки (путь) тоже переносится.
     pub fn wrap_h(&self, s: &str, f: Font, w: i32) -> i32 {
         let ws: Vec<u16> = s.encode_utf16().collect();
         unsafe {
             let old = SelectObject(self.dc, self.fonts.get(f) as HGDIOBJ);
             let mut rc = RECT { left: 0, top: 0, right: w.max(10), bottom: 0 };
-            DrawTextW(self.dc, ws.as_ptr(), ws.len() as i32, &mut rc, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+            DrawTextW(self.dc, ws.as_ptr(), ws.len() as i32, &mut rc, DT_CALCRECT | DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX);
             SelectObject(self.dc, old);
             rc.bottom
         }
     }
 
     pub fn text_wrapped(&self, r: R, s: &str, f: Font, c: Rgb) {
-        self.text_in(r, s, f, c, DT_LEFT | DT_TOP | DT_WORDBREAK);
+        self.text_in(r, s, f, c, DT_LEFT | DT_TOP | DT_WORDBREAK | DT_EDITCONTROL);
     }
 
     pub fn text_w(&self, s: &str, f: Font) -> i32 {

@@ -2,6 +2,7 @@ use super::*;
 use super::input::wnd_proc;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::atomic::Ordering;
 use std::sync::Once;
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows_sys::Win32::Graphics::Gdi::{
@@ -28,8 +29,8 @@ pub(super) enum Hit {
 }
 
 thread_local! {
-    static HW: Cell<HWND> = const { Cell::new(null_mut()) };
-    static TARGET: Cell<HWND> = const { Cell::new(null_mut()) };
+    pub(super) static HW: Cell<HWND> = const { Cell::new(null_mut()) };
+    pub(super) static TARGET: Cell<HWND> = const { Cell::new(null_mut()) };
     pub(super) static SYM_MODE: Cell<bool> = const { Cell::new(false) };
     pub(super) static CAT: Cell<u8> = const { Cell::new(1) };
     pub(super) static SEL: Cell<usize> = const { Cell::new(0) };
@@ -38,7 +39,7 @@ thread_local! {
     pub(super) static HOVER: Cell<Option<Hit>> = const { Cell::new(None) };
     pub(super) static SEL_ALL: Cell<bool> = const { Cell::new(false) };
     pub(super) static QUERY: RefCell<String> = const { RefCell::new(String::new()) };
-    pub(super) static MRU: RefCell<Vec<&'static str>> = RefCell::new(vec!["🔥", "👍", "😂", "🎉", "❤️", "🦀", "🚀"]);
+    pub(super) static MRU: RefCell<Vec<&'static str>> = RefCell::new(super::recent::load());
     pub(super) static HITS: RefCell<Vec<(RECT, Hit)>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -60,8 +61,8 @@ pub(super) fn filter_localized(sym_mode: bool, cat: u8, query: &str, mru: &[&'st
         return pool
             .iter()
             .enumerate()
-            .filter(|(i, e)| e.name.contains(&q) || e.kw.contains(&q) ||
-                (tw && labels_tw(sym_mode).get(*i).is_some_and(|(_, name, kw)| name.contains(&q) || kw.contains(&q))))
+            .filter(|(i, e)| q.split_whitespace().all(|word| e.name.contains(word) || e.kw.contains(word) ||
+                (tw && labels_tw(sym_mode).get(*i).is_some_and(|(_, name, kw)| name.contains(word) || kw.contains(word)))))
             .map(|(_, e)| e.ch)
             .collect();
     }
@@ -72,6 +73,19 @@ pub(super) fn filter_localized(sym_mode: bool, cat: u8, query: &str, mru: &[&'st
         return mru.to_vec();
     }
     EMOJIS.iter().filter(|e| e.cat == cat).map(|e| e.ch).collect()
+}
+
+/// Where an arrow key puts the selection among `n` items, and the first row the grid must then show.
+pub(super) fn arrow(key: u16, sel: usize, scroll: usize, visible: usize, n: usize) -> (usize, usize) {
+    let sel = match key {
+        VK_LEFT => sel.saturating_sub(1),
+        VK_UP => sel.saturating_sub(COLS),
+        VK_DOWN => (sel + COLS).min(n - 1),
+        _ => (sel + 1).min(n - 1),
+    };
+    let row = sel / COLS;
+    // the nearest first row that has the selection's row on screen: the wheel may have left it on either side
+    (sel, scroll.clamp(row.saturating_sub(visible.saturating_sub(1)), row))
 }
 
 pub(super) fn utf16_inputs(s: &str) -> Vec<INPUT> {
@@ -97,7 +111,8 @@ pub(super) fn clamp_to_work(x: i32, y: i32, w: i32, h: i32, work: RECT) -> (i32,
     (x.clamp(min_x, max_x), y.clamp(min_y, max_y))
 }
 
-unsafe fn anchor_pos(target: HWND, w: i32, h: i32) -> (i32, i32) {
+/// The caret of `target` (else the pointer) and its monitor.
+unsafe fn anchor(target: HWND) -> (POINT, HMONITOR) {
     let mut pt = POINT { x: 0, y: 0 };
     let mut found = false;
     if !target.is_null() {
@@ -118,7 +133,10 @@ unsafe fn anchor_pos(target: HWND, w: i32, h: i32) -> (i32, i32) {
         GetCursorPos(&mut pt);
         pt.y += sc(14);
     }
-    let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    (pt, MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST))
+}
+
+unsafe fn anchor_pos((pt, mon): (POINT, HMONITOR), w: i32, h: i32) -> (i32, i32) {
     let mut mi: MONITORINFO = zeroed();
     mi.cbSize = size_of::<MONITORINFO>() as u32;
     if GetMonitorInfoW(mon, &mut mi) != 0 {
@@ -137,25 +155,28 @@ pub(super) unsafe fn make_font(px: i32, face: &str, weight: i32) -> HFONT {
     )
 }
 
-pub(super) unsafe fn close_picker() {
+pub unsafe fn close_picker() {
+    super::keys::OPEN_HW.store(0, Ordering::SeqCst);
     let hw = HW.get();
     if !hw.is_null() {
+        KillTimer(hw, super::input::CLOSE_TIMER);
         ShowWindow(hw, SW_HIDE);
     }
 }
 
 pub(super) unsafe fn pick_char(ch: &'static str) {
     let target = TARGET.get();
-    close_picker();
-    if !SYM_MODE.get() {
-        MRU.with_borrow_mut(|v| push_mru(v, ch));
+    if target.is_null() || IsWindow(target) == 0 || GetForegroundWindow() != target {
+        return;
     }
-    if !target.is_null() && IsWindow(target) != 0 {
-        force_fg(target);
-        let inputs = utf16_inputs(ch);
-        if !inputs.is_empty() {
-            SendInput(inputs.len() as u32, inputs.as_ptr(), size_of::<INPUT>() as i32);
-        }
+    let inputs = utf16_inputs(ch);
+    if inputs.is_empty() || SendInput(inputs.len() as u32, inputs.as_ptr(), size_of::<INPUT>() as i32) == 0 {
+        return;
+    }
+    if !SYM_MODE.get() && (CAT.get() != 0 || QUERY.with_borrow(|q| !q.is_empty())) {
+        MRU.with_borrow_mut(|v| { push_mru(v, ch); super::recent::save(v); });
+        let hw = HW.get();
+        if !hw.is_null() { InvalidateRect(hw, null(), 0); }
     }
 }
 
@@ -247,10 +268,14 @@ pub unsafe fn show() {
     SEL_ALL.set(false);
     QUERY.with_borrow_mut(|q| q.clear());
 
-    let (w, h) = (sc(W_DP), sc(H_DP));
+    let anchor = anchor(target);
+    let (mut dpi, mut dy) = (96, 96);
+    windows_sys::Win32::UI::HiDpi::GetDpiForMonitor(anchor.1, 0, &mut dpi, &mut dy); // 0: MDT_EFFECTIVE_DPI
+    super::input::PICKER_SCALE.set(dpi as f32 / 96.0);
+    let (w, h) = super::input::at_scale(|| (sc(W_DP), sc(H_DP)));
     if hw.is_null() {
         hw = CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
             cls.as_ptr(),
             null(),
             WS_POPUP,
@@ -265,10 +290,12 @@ pub unsafe fn show() {
         DwmSetWindowAttribute(hw, 33, &corner as *const i32 as _, 4);
     }
 
-    let (x, y) = anchor_pos(target, w, h);
-    SetWindowPos(hw, HWND_TOPMOST, x, y, w, h, SWP_SHOWWINDOW);
+    let (x, y) = anchor_pos(anchor, w, h);
+    SetWindowPos(hw, HWND_TOPMOST, x, y, w, h, SWP_SHOWWINDOW | SWP_NOACTIVATE);
+    super::keys::OPEN_HW.store(hw as isize, Ordering::SeqCst);
+    super::input::sync_mouse_state();
+    SetTimer(hw, super::input::CLOSE_TIMER, super::input::CLOSE_POLL_MS, None);
     InvalidateRect(hw, null(), 0);
-    force_fg(hw);
 }
 
 #[cfg(test)]

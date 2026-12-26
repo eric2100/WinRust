@@ -3,8 +3,92 @@
 use super::*;
 
 /// The modifiers Windows holds around the F22 it injects for a three-finger tap set to "Search": exactly Win+Ctrl+Shift.
-pub(super) fn touchpad_search_tap(win: bool, ctrl: bool, shift: bool, alt: bool) -> bool {
-    win && ctrl && shift && !alt
+pub(super) fn touchpad_search_tap(mods: u32) -> bool {
+    mods == sc::MOD_WIN | sc::MOD_CONTROL | sc::MOD_SHIFT
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TouchpadGesture { Search, ShowDesktop, TaskView }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum InjectedAction { Pass, Swallow, Trigger(TouchpadGesture), MaskWinRelease }
+
+/// Matches synthetic Win chords Windows' Precision Touchpad driver injects for multi-finger gestures:
+/// 3/4-finger tap (`Win+Ctrl+Shift+F22`), swipe down (`Win+D`), and swipe up (`Win+Tab` when Explorer is absent).
+pub(super) fn match_touchpad_gesture(
+    vk: u32,
+    mods: u32,
+    remote_fg: bool,
+    explorer_up: bool,
+    own_probe: bool,
+) -> Option<TouchpadGesture> {
+    if remote_fg || own_probe {
+        return None;
+    }
+    if vk == VK_F22 as u32 && touchpad_search_tap(mods) {
+        Some(TouchpadGesture::Search)
+    } else if vk == b'D' as u32 && mods == sc::MOD_WIN {
+        Some(TouchpadGesture::ShowDesktop)
+    } else if vk == VK_TAB as u32 && mods == sc::MOD_WIN && !explorer_up {
+        Some(TouchpadGesture::TaskView)
+    } else {
+        None
+    }
+}
+
+/// Tracks the held key and Win-release masking for injected Precision Touchpad gestures so repeats do not re-fire,
+/// matching key-ups are swallowed even if Win releases first, and the injected Win release does not open stock Start.
+pub(super) fn step_injected_gesture(
+    swallowed: &AtomicU32,
+    mask_win: &AtomicBool,
+    vk: u32,
+    down: bool,
+    gesture: Option<TouchpadGesture>,
+) -> InjectedAction {
+    let is_win = matches!(vk as u16, VK_LWIN | VK_RWIN);
+    if !down {
+        if is_win && mask_win.swap(false, Relaxed) {
+            return InjectedAction::MaskWinRelease;
+        }
+        let matched = vk != 0 && swallowed.compare_exchange(vk, 0, Relaxed, Relaxed).is_ok();
+        return if matched || gesture.is_some() { InjectedAction::Swallow } else { InjectedAction::Pass };
+    }
+    if is_win {
+        swallowed.store(0, Relaxed);
+        mask_win.store(false, Relaxed);
+        return InjectedAction::Pass;
+    }
+    match gesture {
+        Some(g) if swallowed.swap(vk, Relaxed) != vk => {
+            mask_win.store(true, Relaxed);
+            InjectedAction::Trigger(g)
+        }
+        Some(_) => InjectedAction::Swallow,
+        None => {
+            if vk != 0 {
+                let _ = swallowed.compare_exchange(vk, 0, Relaxed, Relaxed);
+            }
+            InjectedAction::Pass
+        }
+    }
+}
+
+/// Ctrl+Esc and nothing else held (Ctrl+Shift+Esc is the Task Manager), unless the user gave it to an action of their own.
+pub(super) fn ctrl_esc_start(table: &sc::Table, mods: u32, vk: u32) -> bool {
+    mods == sc::MOD_CONTROL && vk == VK_ESCAPE as u32 && !sc::ALL.iter().any(|a| a.global() && table[*a as usize].matches(mods, vk))
+}
+
+#[test]
+fn ctrl_esc_opens_start_and_its_neighbours_stay_windows_own() {
+    const ESC: u32 = VK_ESCAPE as u32;
+    let mut table = sc::ALL.map(|a| a.default());
+    assert!(ctrl_esc_start(&table, sc::MOD_CONTROL, ESC));
+    for mods in [0, sc::MOD_CONTROL | sc::MOD_SHIFT, sc::MOD_CONTROL | sc::MOD_ALT, sc::MOD_CONTROL | sc::MOD_WIN] {
+        assert!(!ctrl_esc_start(&table, mods, ESC));
+    }
+    assert!(!ctrl_esc_start(&table, sc::MOD_CONTROL, VK_TAB as u32));
+    table[Action::BarClip as usize] = sc::Shortcut::new(sc::MOD_CONTROL, ESC);
+    assert!(!ctrl_esc_start(&table, sc::MOD_CONTROL, ESC));
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,7 +140,10 @@ pub(super) fn matches_win_q_fallback(table: &i18n::shortcuts::Table, cur: u32, v
         && !sc::ALL.iter().any(|&a| a.global() && table[a as usize].matches(sc::MOD_WIN, 0x51))
 }
 
-pub(super) fn matches_emoji_hook(table: &i18n::shortcuts::Table, cur: u32, vk: u32, explorer_up: bool) -> bool {
+pub(super) fn matches_emoji_hook(table: &i18n::shortcuts::Table, cur: u32, vk: u32, explorer_up: bool, disabled: bool) -> bool {
+    if disabled {
+        return false;
+    }
     use i18n::shortcuts::{self as sc, Action};
     let configured = table[Action::BarEmoji as usize];
     let is_default = configured == Action::BarEmoji.default();
@@ -68,4 +155,34 @@ pub(super) fn matches_emoji_hook(table: &i18n::shortcuts::Table, cur: u32, vk: u
         && cur == sc::MOD_WIN
         && vk == VK_OEM_1 as u32
         && !sc::ALL.iter().any(|&a| a.global() && table[a as usize].matches(sc::MOD_WIN, VK_OEM_1 as u32))
+}
+
+/// Whether this event is a new press of a Win+key shortcut, not the auto-repeat of the key in `held`.
+pub(super) fn first_press(held: &AtomicU32, vk: u32, down: bool) -> bool {
+    down && held.swap(vk, Relaxed) != vk
+}
+
+/// The key in `WIN_HELD` after this event. Pressing Win clears it too: a release on the UAC or lock screen never gets here.
+pub(super) fn held_after(held: u32, vk: u32, down: bool) -> u32 {
+    let win = matches!(vk as u16, VK_LWIN | VK_RWIN);
+    let over = if down { win } else { held == vk };
+    if over { 0 } else { held }
+}
+
+#[test]
+fn a_held_win_shortcut_acts_once_per_press() {
+    const WIN: u32 = VK_LWIN as u32;
+    let presses = |keys: &[(u32, bool)]| {
+        let held = AtomicU32::new(0);
+        keys.iter().filter(|&&(vk, down)| {
+            held.store(held_after(held.load(Relaxed), vk, down), Relaxed);
+            vk != WIN && first_press(&held, vk, down)
+        }).count()
+    };
+    let (win, one, one_up, two) = ((WIN, true), (0x31, true), (0x31, false), (0x32, true));
+    assert_eq!(presses(&[win, one, one, one, one_up]), 1, "auto-repeat");
+    assert_eq!(presses(&[win, one, one_up, one, one_up]), 2, "pressed twice while Win stays down");
+    assert_eq!(presses(&[win, one, two, two]), 2, "another key");
+    // UAC or the lock screen took the releases: the next Win press starts over
+    assert_eq!(presses(&[win, one, win, one]), 2, "a lost release");
 }

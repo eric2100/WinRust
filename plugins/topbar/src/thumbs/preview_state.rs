@@ -2,6 +2,7 @@
 
 use super::*;
 use super::icons::{CardIcon, Thumbnail, fit_thumbnail};
+use super::thumbbar::TbButton;
 
 // ---------- previews above an app button ----------
 
@@ -38,6 +39,7 @@ pub(super) struct PvState {
     pub(super) sel: Option<usize>,
     pub(super) media: Vec<bool>,
     pub(super) media_hot: Option<(usize, u8)>,
+    pub(super) tb: Vec<Vec<TbButton>>,
     pub(super) cx: i32,
 }
 
@@ -111,6 +113,7 @@ thread_local! {
     pub(crate) static PVWND: Cell<HWND> = const { Cell::new(null_mut()) };
     pub(super) static PV: RefCell<PvState> = RefCell::new(PvState::default());
     pub(super) static PV_GEN: Cell<u64> = const { Cell::new(0) }; // bumped on every layout/hide so WM_PAINT never overwrites newer state
+    pub(super) static PV_BAR: Cell<HWND> = const { Cell::new(null_mut()) }; // the other monitor's bar the previews are over, null: the main one
     pub(super) static PV_BTN: Cell<i32> = const { Cell::new(NONE) };
     pub(super) static PV_AWAY: Cell<u64> = const { Cell::new(0) };
     pub(super) static PV_HOLD: Cell<PreviewHold> = const { Cell::new(PreviewHold::Hover) };
@@ -158,6 +161,12 @@ pub(super) fn media_flags(cards: &[PreviewCard]) -> Vec<bool> {
     let flags = unsafe { media_for(&pv_window_hwnds(cards)) };
     let mut k = 0;
     cards.iter().map(|c| if c.window_hwnd().is_some() { k += 1; flags[k - 1] } else { false }).collect()
+}
+
+/// The bottom-strip flag per card: a card carries the strip when it belongs to the media session or its window
+/// registered thumbnail-toolbar buttons (#1813). Runs parallel to `cards`.
+pub(super) fn strip_flags(cards: &[PreviewCard], tb: &[Vec<TbButton>]) -> Vec<bool> {
+    media_flags(cards).iter().zip(tb).map(|(&m, t)| m || !t.is_empty()).collect()
 }
 
 fn pv_window_hwnds(cards: &[PreviewCard]) -> Vec<HWND> {
@@ -232,7 +241,7 @@ pub(super) unsafe fn group_title(members: &[(HWND, RECT)]) -> String {
             names.push(name);
         }
     }
-    let base = t!("Группа", "Group", ja: "グループ", pt: "Grupo", zh: "组", tw: "群組", uk: "Група");
+    let base = t!("Группа", "Group", ar: "مجموعة", ja: "グループ", pt: "Grupo", zh: "组", es: "Grupo", tw: "群組", uk: "Група", fr: "Groupe", de: "Gruppe", tr: "Grup");
     if names.is_empty() {
         format!("{base} ({})", members.len())
     } else if names.len() == 1 {
@@ -242,3 +251,46 @@ pub(super) unsafe fn group_title(members: &[(HWND, RECT)]) -> String {
     }
 }
 
+
+thread_local! {
+    pub(super) static DRAG_CARD: Cell<Option<(HWND, i32, i32)>> = const { Cell::new(None) };
+}
+
+pub(super) fn move_card(cards: &mut Vec<PreviewCard>, source: HWND, to: usize) -> bool {
+    let Some(from) = cards.iter().position(|c| c.window_hwnd() == Some(source)) else { return false };
+    if from == to || cards.get(to).and_then(PreviewCard::window_hwnd).is_none() { return false; }
+    let card = cards.remove(from);
+    cards.insert(to, card);
+    true
+}
+
+#[test]
+fn port_move_cards() {
+    let mut cards = vec![PreviewCard::Group { members: vec![], work: RECT::default(), focus: null_mut() }];
+    cards.extend((1..=3).map(|w| PreviewCard::Window(w as HWND)));
+    assert!(!move_card(&mut cards, 1 as HWND, 0));
+    assert!(!move_card(&mut cards, 1 as HWND, 1));
+    assert!(!move_card(&mut cards, 1 as HWND, 99));
+    assert!(!move_card(&mut cards, 99 as HWND, 1));
+    assert!(move_card(&mut cards, 1 as HWND, 3));
+    assert_eq!(cards.iter().filter_map(PreviewCard::window_hwnd).collect::<Vec<_>>(), [2 as HWND, 3 as HWND, 1 as HWND]);
+    assert!(move_card(&mut cards, 1 as HWND, 1));
+    assert_eq!(cards[1].window_hwnd(), Some(1 as HWND));
+    assert!(cards[0].is_group());
+}
+
+pub(super) unsafe fn begin_drag(hwnd: HWND, x: i32, y: i32) {
+    if i18n::reg::get_dword(r"HKCU\Software\WinRust\Enhancements", "DragPreviews") != Some(1) { return; }
+    let source = PV.with_borrow(|p| {
+        let k = card_at(&p.rects, x, y)?;
+        let rect = p.rects.get(k)?;
+        let n = p.tb.get(k).map_or(0, Vec::len);
+        let hit = if n > 0 { tb_hit(rect, n, x, y) } else { media_hit(rect, x, y) };
+        if close_hot(hwnd, rect) || (p.media.get(k).copied().unwrap_or(false) && hit.is_some()) { return None; }
+        p.cards.get(k)?.window_hwnd()
+    });
+    if let Some(w) = source {
+        SetCapture(hwnd);
+        if GetCapture() == hwnd { DRAG_CARD.set(Some((w, x, y))); }
+    }
+}

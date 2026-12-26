@@ -31,8 +31,32 @@ mod tests {
             parse(&["--select=C:\\Program", "Files\\App\\app.exe"]),
             (PathBuf::from("C:\\Program Files\\App"), Some("app.exe".into()))
         );
+        assert_eq!(
+            parse(&["--select", "C:\\Program Files\\My App\\app.exe"]),
+            (PathBuf::from("C:\\Program Files\\My App"), Some("app.exe".into()))
+        );
+        assert_eq!(
+            parse(&["--select", "D:\\Projects\\WinRust\\"]),
+            (PathBuf::from("D:\\Projects"), Some("WinRust".into()))
+        );
+        assert_eq!(parse(&["--select", "C:\\"]), (PathBuf::from("C:\\"), None));
         assert_eq!(parse(&["D:\\Folder\\"]), (PathBuf::from("D:\\Folder"), None));
         assert_eq!(parse(&["C:\\"]), (PathBuf::from("C:\\"), None));
+    }
+
+    #[test]
+    fn a_zip_on_the_command_line_opens_the_archive_itself() {
+        let d = std::env::temp_dir().join(format!("rx-startzip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let z = d.join("a.zip");
+        std::fs::write(&z, b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0").unwrap();
+        let parse = |args: &[String]| super::parse_start_target(args.iter().cloned());
+        // a double click on the desktop starts us with the archive: open it, not the folder holding it (#1788)
+        assert_eq!(parse(&[z.to_string_lossy().into_owned()]), (z.clone(), None));
+        // /select still means "show this file in its folder"
+        assert_eq!(parse(&[format!("/select,{}", z.display())]), (d.clone(), Some("a.zip".into())));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -111,7 +135,8 @@ mod tests {
         assert_eq!(super::bar_strips(Side::Top, Style::Normal, false, top_hidden, 1080), (34, 0));
         assert_eq!(super::bar_strips(Side::Bottom, Style::Normal, false, bottom, 1080), (0, 34));
         assert_eq!(super::bar_strips(Side::Bottom, Style::Normal, false, bottom_hidden, 1080), (0, 34));
-        assert_eq!(super::bar_strips(Side::Bottom, Style::Tiling, false, top, 1080), (34, 0));
+        assert_eq!(super::bar_strips(Side::Top, Style::Tiling, false, top, 1080), (34, 0));
+        assert_eq!(super::bar_strips(Side::Bottom, Style::Tiling, false, bottom, 1080), (0, 34));
         assert_eq!(super::bar_strips(Side::Top, Style::Normal, true, top, 1080), (0, 0));
 
         // Side bar strips (visible, mid-slide, fullscreen-slid-off, autohide, and secondary monitors).
@@ -173,12 +198,13 @@ mod tests {
         let mut w = zipx::Writer::new(fs::File::create(&z).unwrap());
         w.add_prepared(zipx::prepare("inner/f.txt".into(), &d.join("f.txt")).unwrap()).unwrap();
         w.add_prepared(zipx::prepare("top.txt".into(), &d.join("f.txt")).unwrap()).unwrap();
+        w.add_prepared(zipx::prepare("inner/a?.txt".into(), &d.join("f.txt")).unwrap()).unwrap(); // made on another system
         w.finish().unwrap();
         let names = |dir: &PathBuf| rows_of(dir).unwrap().into_iter().map(|r| format!("{}{}", r.name, if r.dir { "/" } else { "" })).collect::<Vec<_>>();
         assert_eq!(names(&z), ["inner/", "top.txt"]); // folders first
-        assert_eq!(names(&z.join("inner")), ["f.txt"]);
+        assert_eq!(names(&z.join("inner")), ["a?.txt", "f.txt"]);
         assert!(rows_of(&d.join("nothing.zip")).is_none());
-        let paths = [z.join("inner").join("f.txt"), z.join("top.txt")];
+        let paths = [z.join("inner").join("f.txt"), z.join("top.txt"), z.join("inner").join("a?.txt")];
         let real = real_paths(&paths).unwrap();
         assert!(real.iter().all(|p| p.is_file() && fs::read_to_string(p).unwrap() == "hello"), "{real:?}");
         assert_eq!(real_paths(&[d.join("f.txt")]).unwrap(), [d.join("f.txt")], "ordinary files stay as they are");
@@ -204,7 +230,18 @@ mod tests {
 
     use super::*;
 
-    fn r(name: &str, dir: bool, size: u64, time: u64) -> Row { Row { name: name.into(), dir, size, time, icon: -1, thumb: -2 , hdr: false, grp: -1 } }
+    fn r(name: &str, dir: bool, size: u64, time: u64) -> Row { Row { display_date: None, name: name.into(), dir, size, time, icon: -1, thumb: -2 , hdr: false, grp: -1 } }
+    #[test]
+    fn port_display_date_sort_reverts_to_disk_order() {
+        let mut rows = [r("one", true, 0, 10), r("two", true, 0, 20)];
+        rows[0].display_date = Some(30);
+        sort_rows(&mut rows, 1, true, None);
+        assert_eq!(names(&rows), ["two", "one"]);
+        assert_eq!(rows[1].time, 10);
+        rows[1].display_date = None;
+        sort_rows(&mut rows, 1, true, None);
+        assert_eq!(names(&rows), ["one", "two"]);
+    }
     fn names(v: &[Row]) -> Vec<&str> { v.iter().map(|r| r.name.as_str()).collect() }
 
     /// A folder name full of what cmd and PowerShell treat as code: both consoles must land in it and run nothing else.
@@ -228,6 +265,24 @@ mod tests {
         assert!(!console_dir(Path::new(r"Portable devices\Phone")) && !console_dir(&d.join(super::BIN)));
     }
 
+    /// rs-shell starts us with NUL as standard input: a console opened from here must not get it, or it closes at once (#1890).
+    #[test]
+    fn consoles_stay_open_when_our_own_input_is_nul() {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::{Console::{GetStdHandle, STD_INPUT_HANDLE, SetStdHandle}, Threading::{TerminateProcess, WaitForSingleObject}};
+        let sys = PathBuf::from(env::var_os("SystemRoot").unwrap()).join("System32");
+        let nul = fs::File::open("NUL").unwrap();
+        let old = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+        unsafe { SetStdHandle(STD_INPUT_HANDLE, nul.as_raw_handle() as _) };
+        let started = spawn_console(&sys.join("cmd.exe"), "", &env::temp_dir(), SW_HIDE);
+        unsafe { SetStdHandle(STD_INPUT_HANDLE, old) };
+        let p = started.unwrap();
+        let waited = unsafe { WaitForSingleObject(p.as_raw_handle() as _, 2000) };
+        unsafe { TerminateProcess(p.as_raw_handle() as _, 0) };
+        assert_eq!(waited, WAIT_TIMEOUT, "cmd closed by itself");
+        assert!(spawn_console(&sys.join("no such console.exe"), "", &env::temp_dir(), SW_HIDE).is_err());
+    }
+
     #[test]
     fn copy_as_path_quotes_every_selection_and_joins_with_crlf() {
         assert_eq!(path_text(&[]), "");
@@ -242,46 +297,87 @@ mod tests {
     }
 
     #[test]
-    fn rows_hide_shortcut_extensions_everywhere_and_desktop_trims_paths() {
+    fn chat_drag_distinguishes_files_from_shortcuts() {
+        assert_ne!(shown_name("照片.jpg.lnk", false), shown_name("照片.jpg", false));
+    }
+
+    #[test]
+    fn folder_shortcuts_show_extensions_and_desktop_trims_paths() {
         assert_eq!(shown_name(r"C:\Users\Public\Desktop\Steam.lnk", true), "Steam");
         assert_eq!(shown_name("Notes.txt", true), "Notes.txt");
         assert_eq!(shown_name(super::BIN, true), "Корзина");
         assert_eq!(shown_name(r"C:\x\Game.URL", true), "Game");
-        assert_eq!(shown_name("Steam.lnk", false), "Steam");
-        assert_eq!(shown_name("Game.URL", false), "Game");
-        assert_eq!(shown_name("Legacy.pif", false), "Legacy");
+        assert_eq!(shown_name("Steam.lnk", false), "Steam.lnk");
+        assert_eq!(shown_name("Game.URL", false), "Game.URL");
+        assert_eq!(shown_name("Legacy.pif", false), "Legacy.pif");
         assert_eq!(shown_name("Notes.txt", false), "Notes.txt");
-        assert_eq!(shown_name(r"C:\x\Steam.lnk", false), r"C:\x\Steam");
+        assert_eq!(shown_name(r"C:\x\Steam.lnk", false), r"C:\x\Steam.lnk");
         assert_eq!(shown_name(".lnk", false), ".lnk");
         assert_eq!(shown_name(r"C:\x\.lnk", false), r"C:\x\.lnk");
-        assert_eq!(shown_name("日本語.lnk", false), "日本語");
+        assert_eq!(shown_name("日本語.lnk", false), "日本語.lnk");
         assert_eq!(shown_name("日本語", false), "日本語");
     }
 
     #[test]
     fn folders_first_then_by_the_chosen_column() {
         let mut v = vec![r("b.txt", false, 5, 1), r("A", true, 0, 2), r("a.txt", false, 9, 3)];
-        sort_rows(&mut v, 0, true, false);
+        sort_rows(&mut v, 0, true, None);
         assert_eq!(names(&v), ["A", "a.txt", "b.txt"]);
-        sort_rows(&mut v, 3, false, false); // biggest first, the folder still on top
+        sort_rows(&mut v, 3, false, None); // biggest first, the folder still on top
         assert_eq!(names(&v), ["A", "a.txt", "b.txt"]);
-        sort_rows(&mut v, 1, true, false); // oldest first
+        sort_rows(&mut v, 1, true, None); // oldest first
         assert_eq!(names(&v), ["A", "b.txt", "a.txt"]);
+    }
+
+    #[test]
+    fn type_key_orders_by_kind_extension_and_name() {
+        let kind = |n: &str, d: bool| { let (t, e, _) = type_key(n, d); (t, e) };
+        assert_eq!(kind(r"C:\d\b.tar.gz", false), ("Файл GZ".into(), "GZ".into()));
+        assert_eq!(kind("notes.TXT", false), ("Файл TXT".into(), "TXT".into()));
+        assert_eq!(kind(".gitignore", false), ("Файл".into(), String::new()));
+        assert_eq!(kind("Makefile", false), ("Файл".into(), String::new()));
+        assert_eq!(kind("folder", true), ("Папка с файлами".into(), String::new()));
+        assert!(type_key("a.png", false) < type_key("b.txt", false), "the type and its extension come before the name");
+        assert!(type_key("a.txt", false) < type_key("b.txt", false), "same type: the name decides");
+        assert!(type_key("file 2.txt", false) < type_key("file 10.txt", false), "names in Windows' logical order");
+    }
+
+    #[test]
+    fn type_sort_groups_files_by_type_then_name() {
+        let mut v = vec![
+            r("z.txt", false, 0, 0), r("a.TXT", false, 0, 0), r("b.png", false, 0, 0),
+            r("Makefile", false, 0, 0), r("c.txt", false, 0, 0), r("Docs", true, 0, 0),
+        ];
+        sort_rows(&mut v, 2, true, None);
+        // folders first; plain files ("Файл") before typed ones; then by extension, same type by name
+        assert_eq!(names(&v), ["Docs", "Makefile", "b.png", "a.TXT", "c.txt", "z.txt"]);
+        sort_rows(&mut v, 2, false, None);
+        assert_eq!(names(&v), ["Docs", "z.txt", "c.txt", "a.TXT", "b.png", "Makefile"]);
+    }
+
+    #[test]
+    fn desktop_sort_menu_maps_every_item_to_its_column() {
+        assert_eq!(desk_sort_col(8), Some(0)); // name
+        assert_eq!(desk_sort_col(9), Some(1)); // date
+        assert_eq!(desk_sort_col(10), Some(3)); // size
+        assert_eq!(desk_sort_col(12), Some(2)); // type
+        assert_eq!(desk_sort_col(11), None); // arrange icons: keeps the current order
+        assert_eq!(desk_sort_col(20), None); // the folder menu's own sort ids
     }
 
     #[test]
     fn search_hit_paths_sort_by_file_name() {
         let mut v = vec![r("C:\\z\\b.txt", false, 1, 1), r("D:\\a\\a.txt", false, 1, 1)];
-        sort_rows(&mut v, 0, true, false);
+        sort_rows(&mut v, 0, true, None);
         assert_eq!(names(&v), ["D:\\a\\a.txt", "C:\\z\\b.txt"]);
     }
 
     #[test]
     fn numbers_in_names_sort_by_value_like_explorer() {
         let mut v: Vec<Row> = ["10", "2", "1", "100", "11", "01", "1-10", "1-2", "a10", "a2", "a1", "b", "A", "img10", "img2", "file 10", "file 2", "x.txt", "x (1).txt"].iter().map(|n| r(n, false, 0, 0)).collect();
-        sort_rows(&mut v, 0, true, false);
+        sort_rows(&mut v, 0, true, None);
         assert_eq!(names(&v), ["01", "1", "1-2", "1-10", "2", "10", "11", "100", "A", "a1", "a2", "a10", "b", "file 2", "file 10", "img2", "img10", "x (1).txt", "x.txt"]);
-        sort_rows(&mut v, 0, false, false); // newest first: the same order reversed
+        sort_rows(&mut v, 0, false, None); // newest first: the same order reversed
         assert_eq!(names(&v), ["x.txt", "x (1).txt", "img10", "img2", "file 10", "file 2", "b", "a10", "a2", "a1", "A", "100", "11", "10", "2", "1-10", "1-2", "1", "01"]);
     }
 
@@ -291,14 +387,14 @@ mod tests {
         let all: Vec<String> = (0..40).flat_map(|i| [format!("{i}.txt"), format!("{i} m².txt"), format!("²{i}.txt"), format!("{i}²{}.txt", 40 - i)]).collect();
         let sorted = |by: usize| {
             let mut v: Vec<Row> = (0..all.len()).map(|i| r(&all[(i * by + by) % all.len()], false, 0, 0)).collect();
-            sort_rows(&mut v, 0, true, false);
+            sort_rows(&mut v, 0, true, None);
             v.into_iter().map(|r| r.name).collect::<Vec<_>>()
         };
         let one = sorted(1);
         assert_eq!(one.len(), 160);
         for by in [3, 7, 11, 13, 17, 19, 23, 159] { assert_eq!(sorted(by), one); } // none shares a factor with 160: every name once
         let mut v: Vec<Row> = ["zoo", "\u{e9}t\u{e9} 10", "eta", "\u{e9}t\u{e9} 2", ""].iter().map(|n| r(n, false, 0, 0)).collect();
-        sort_rows(&mut v, 0, true, false);
+        sort_rows(&mut v, 0, true, None);
         assert_eq!(names(&v), ["", "eta", "\u{e9}t\u{e9} 2", "\u{e9}t\u{e9} 10", "zoo"]);
         let (a, b) = ("a".repeat(5000) + "2", "a".repeat(5000) + "10"); // longer than the first buffer
         assert!(name_key(&a) < name_key(&b) && !name_key(&a).is_empty());
@@ -322,13 +418,41 @@ mod tests {
         let c = BCTX.get();
         let at = |day: i64| (day * DAY - c.off) as u64; // local midnight of that day, as FILETIME ticks
         let mut v = vec![r("today", false, 0, at(c.today)), r("yesterday", false, 0, at(c.today - 1)), r("old", false, 0, at(c.today - 400))];
-        let hidden = insert_headers(&mut v, 0);
+        let titles = group_titles(&v, Some(Group::Date));
+        let hidden = insert_headers(&mut v, &titles, &Default::default());
         assert_eq!(names(&v), ["?Сегодня", "today", "?Вчера", "yesterday", "?Давно", "old"]);
         assert!(hidden.iter().all(|h| h.is_empty()));
         let mut v = vec![r("a", false, 0, at(c.today)), r("b", false, 0, at(c.today)), r("c", false, 0, at(c.today - 1))];
-        let hidden = insert_headers(&mut v, 1); // the Today group starts folded
+        let hidden = insert_headers(&mut v, &titles, &[titles[0].clone()].into()); // the Today group starts folded
         assert_eq!(names(&v), ["?Сегодня", "?Вчера", "c"]);
         assert_eq!(names(&hidden[0]), ["a", "b"]);
+    }
+
+    #[test]
+    fn type_headings_gather_rows_as_the_type_column_names_them() {
+        let mut v = vec![r("b.txt", false, 5, 0), r("a.PNG", false, 1, 0), r("z", true, 0, 0), r("a.TXT", false, 9, 0), r("Makefile", false, 0, 0)];
+        sort_rows(&mut v, 0, true, Some(Group::Type));
+        assert_eq!(v.iter().map(|r| r.grp).collect::<Vec<_>>(), [0, 1, 2, 3, 3]);
+        let titles = group_titles(&v, Some(Group::Type));
+        assert_eq!(titles, ["Папка с файлами", "Файл", "Файл PNG", "Файл TXT"]);
+        let hidden = insert_headers(&mut v, &titles, &["Файл PNG".to_string()].into());
+        assert_eq!(names(&v), ["?Папка с файлами", "z", "?Файл", "Makefile", "?Файл PNG", "?Файл TXT", "a.TXT", "b.txt"]);
+        assert_eq!(names(&hidden[2]), ["a.PNG"]);
+        assert!(group_titles(&[], Some(Group::Type)).is_empty() && group_titles(&v, None).is_empty());
+    }
+
+    #[test]
+    fn a_folder_is_grouped_by_one_thing_and_older_markers_still_count() {
+        assert_eq!(group_of_markers(false, false, false), None);
+        assert_eq!(group_of_markers(false, true, false), Some(Group::Date));
+        assert_eq!(group_of_markers(true, false, false), Some(Group::Date)); // Downloads, untouched
+        assert_eq!(group_of_markers(true, true, false), None); // "off" there
+        for downloads in [false, true] {
+            for by in [None, Some(Group::Date), Some(Group::Type)] {
+                let (date, by_type) = markers_of_group(downloads, by);
+                assert_eq!(group_of_markers(downloads, date, by_type), by);
+            }
+        }
     }
 
     #[test]
@@ -347,6 +471,25 @@ mod tests {
     }
 
     #[test]
+    fn history_goes_past_a_folder_that_is_gone() {
+        let mut h = Hist::default();
+        for p in ["a", "gone", "b", "gone", "c"] { h.visit(p.into()); }
+        assert_eq!(h.back(), Some("gone".into())); // c stays on screen
+        h.skip(Path::new("gone"), Path::new("c"));
+        assert_eq!(h.back(), Some("b".into()));
+        assert_eq!(h.forward(), Some("c".into()));
+        h.back();
+        h.back();
+        h.skip(Path::new("gone"), Path::new("b"));
+        h.visit("x".into());
+        assert_eq!(h.v, ["a", "b", "x"].map(PathBuf::from));
+        h.back();
+        assert_eq!(h.forward(), Some("x".into()));
+        h.skip(Path::new("x"), Path::new("b")); // the same the other way
+        assert_eq!((h.back(), h.forward()), (Some("a".into()), Some("b".into())));
+    }
+
+    #[test]
     fn type_and_size_read_like_explorers() {
         // the tests run in Russian (lang!() in a test build), like Explorer's own Type column
         assert_eq!(type_text("x", true), "Папка с файлами");
@@ -358,6 +501,8 @@ mod tests {
         assert_eq!(size_text(2048), "2 KB");
         assert_eq!(size_text(5 << 20), "5.0 MB");
         assert_eq!(size_text(3 << 30), "3.00 GB");
+        assert_eq!(size_text(1023 << 30), "1023.00 GB");
+        assert_eq!(size_text(7 << 38), "1.75 TB");
     }
 
     #[test]
@@ -365,6 +510,54 @@ mod tests {
         assert_eq!(date_text(0), "");
         let t = date_text(132_000_000_000_000_000); // some day in 2019, local time zone
         assert!(t.len() == 16 && t.starts_with("20"), "{t}");
+    }
+
+    #[test]
+    fn protected_files_have_a_switch_of_their_own() {
+        let (plain, hidden, system, protected) = (0x20, 0x2, 0x4, 0x6);
+        let left_out = |show_hidden, show_system| [plain, hidden, system, protected].map(|a| concealed(a, show_hidden, show_system));
+        assert_eq!(left_out(false, false), [false, true, false, true]);
+        assert_eq!(left_out(true, false), [false, false, false, true]);
+        assert_eq!(left_out(true, true), [false; 4]);
+        assert_eq!(left_out(false, true), [false, true, false, true]); // only together with the hidden ones
+    }
+
+    #[test]
+    fn show_hidden_persists_across_restarts_and_stays_in_sync_with_marker() {
+        let dir = env::temp_dir().join(format!("rx-show-hidden-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let marker = dir.join("nested").join("show-hidden");
+
+        // Fresh start without a marker defaults to hidden files off.
+        let flag = AtomicBool::new(true);
+        assert!(!load_show_hidden_from(&flag, &marker));
+        assert!(!flag.load(Relaxed));
+
+        // Toggling on writes the marker (creating missing parent folders) and survives a restart.
+        assert!(toggle_show_hidden_at(&flag, &marker));
+        assert!(flag.load(Relaxed));
+        assert!(marker.exists());
+
+        let restarted = AtomicBool::new(false);
+        assert!(load_show_hidden_from(&restarted, &marker));
+        assert!(restarted.load(Relaxed));
+
+        // Another window that still had false locally keeps the marker present when toggled on.
+        let stale = AtomicBool::new(false);
+        assert!(toggle_show_hidden_at(&stale, &marker));
+        assert!(stale.load(Relaxed));
+        assert!(marker.exists());
+
+        // Toggling off removes the marker and stays off after a restart.
+        assert!(!toggle_show_hidden_at(&restarted, &marker));
+        assert!(!restarted.load(Relaxed));
+        assert!(!marker.exists());
+
+        let restarted_off = AtomicBool::new(true);
+        assert!(!load_show_hidden_from(&restarted_off, &marker));
+        assert!(!restarted_off.load(Relaxed));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
 

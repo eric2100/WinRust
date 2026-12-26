@@ -1,10 +1,11 @@
 //! WinRust menu drawing on top of native, keyboard-accessible popup menus. Desktop item menus reuse it
 //! without replacing Shell command IDs or taking over extension-owned items and submenus.
 #![allow(unsafe_op_in_unsafe_fn)]
-use crate::ui::{pal, sc};
-use std::{cell::{Cell, RefCell}, ptr};
+use crate::ui::pal;
+use std::{cell::{Cell, RefCell}, path::PathBuf, ptr};
 use windows_sys::Win32::{Foundation::*, Graphics::Gdi::*, UI::{Controls::*, WindowsAndMessaging::*}};
 
+pub(crate) mod assets;
 mod chrome; // custom frame padding and rounded-region trim
 
 mod draw;
@@ -20,6 +21,8 @@ struct Entry {
     shell: bool,
     default: bool,
     bitmap: HBITMAP,
+    icon: Option<assets::Icon>,
+    width: Option<i32>,
     checkmarks: [HBITMAP; 2], // unchecked, checked: borrowed from the Shell menu
     sep: bool,
     sub: bool,
@@ -29,6 +32,17 @@ struct Entry {
 thread_local! {
     static ITEMS: RefCell<Vec<Box<Entry>>> = const { RefCell::new(Vec::new()) }; // alive until the menu is destroyed
     static SHELL_ROOT: Cell<HMENU> = const { Cell::new(ptr::null_mut()) };
+    static POPUP_SCALE: Cell<Option<f32>> = const { Cell::new(None) };
+}
+
+fn sc(v: i32) -> i32 { (v as f32 * POPUP_SCALE.get().unwrap_or_else(crate::ui::scale)).round() as i32 }
+
+// TrackPopupMenu pumps unrelated window messages too: change only the popup's metrics.
+fn with_popup_scale<T>(scale: Option<f32>, track: impl FnOnce() -> T) -> T {
+    let previous = POPUP_SCALE.replace(scale);
+    let result = track();
+    POPUP_SCALE.set(previous);
+    result
 }
 
 unsafe fn insert(m: HMENU, id: usize, label: &str, glyph: &'static str, checked: bool, sep: bool, sub: HMENU) {
@@ -38,7 +52,7 @@ unsafe fn insert(m: HMENU, id: usize, label: &str, glyph: &'static str, checked:
 #[allow(clippy::too_many_arguments)]
 unsafe fn insert_as(m: HMENU, id: usize, label: &str, glyph: &'static str, checked: bool, sep: bool, sub: HMENU, off: bool) {
     let label: Vec<u16> = label.encode_utf16().chain([0]).collect();
-    let mut e = Box::new(Entry { msaa_sig: 0xAA0D_F00D, msaa_len: label.len() as u32 - 1, msaa_text: ptr::null(), label, glyph, checked, shell: false, default: false, bitmap: ptr::null_mut(), checkmarks: [ptr::null_mut(); 2], sep, sub: !sub.is_null(), off });
+    let mut e = Box::new(Entry { msaa_sig: 0xAA0D_F00D, msaa_len: label.len() as u32 - 1, msaa_text: ptr::null(), label, glyph, checked, shell: false, default: false, bitmap: ptr::null_mut(), icon: None, width: None, checkmarks: [ptr::null_mut(); 2], sep, sub: !sub.is_null(), off });
     e.msaa_text = e.label.as_ptr();
     let mut mi: MENUITEMINFOW = std::mem::zeroed();
     mi.cbSize = size_of::<MENUITEMINFOW>() as u32;
@@ -68,6 +82,11 @@ pub unsafe fn item(m: HMENU, id: usize, glyph: &'static str, label: &str, checke
 pub unsafe fn item_icon(m: HMENU, id: usize, label: &str, bitmap: HBITMAP) {
     insert(m, id, label, "", false, false, std::ptr::null_mut());
     ITEMS.with_borrow_mut(|v| if let Some(e) = v.last_mut() { e.bitmap = bitmap; });
+}
+
+/// Appearance for the row just inserted. PNGs load on first paint, never during measurement.
+pub(crate) unsafe fn set_appearance(icon: Option<PathBuf>, width: Option<i32>) {
+    ITEMS.with_borrow_mut(|v| if let Some(e) = v.last_mut() { e.icon = icon.map(assets::Icon::new); e.width = width; });
 }
 
 /// An item that is there but greyed out, as Windows shows Paste with nothing to paste (#438).
@@ -101,7 +120,12 @@ pub unsafe fn track_at(h: HWND, m: HMENU, at: Option<POINT>) -> i32 {
         GetCursorPos(&mut pt);
         pt
     });
-    let id = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, h, std::ptr::null());
+    use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+    let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    let (mut dx, mut dy) = (0, 0);
+    let scale = (!mon.is_null() && GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) == 0 && dx != 0)
+        .then_some(dx as f32 / 96.0);
+    let id = with_popup_scale(scale, || TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, h, std::ptr::null()));
     DestroyMenu(m);
     DeleteObject(bg as _);
     ITEMS.with_borrow_mut(|v| v.clear());
@@ -179,10 +203,11 @@ pub unsafe fn init_shell_popup(m: HMENU) {
                 crate::MENU_CMD | crate::MENU_TERM => "\u{E756}",
                 crate::MENU_CODE => "\u{E943}",
                 crate::MENU_CALC_SIZE => "\u{E9D9}",
+                crate::MENU_CHECKSUM => "\u{E928}",
                 _ => "",
             },
             checked: false, shell: true, default: mi.fState & MFS_DEFAULT != 0,
-            bitmap: mi.hbmpItem,
+            bitmap: mi.hbmpItem, icon: None, width: None,
             checkmarks: [mi.hbmpUnchecked, mi.hbmpChecked],
             sep, sub: !mi.hSubMenu.is_null(),
         });
@@ -257,6 +282,30 @@ unsafe fn bitmap_info(bitmap: HBITMAP) -> Option<BITMAP> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn secondary_popup_measures_rows_at_its_own_scale() {
+        unsafe {
+            crate::ui::set_dpi(192);
+            let menu = CreatePopupMenu();
+            item(menu, 1, "", "Refresh", false);
+            let measure = || {
+                let mut row = MEASUREITEMSTRUCT { CtlType: ODT_MENU, itemData: ITEMS.with_borrow(|v| &*v[0] as *const Entry as usize), ..Default::default() };
+                assert!(message(ptr::null_mut(), WM_MEASUREITEM, &mut row as *mut _ as LPARAM));
+                (row.itemWidth, row.itemHeight)
+            };
+            let owner = measure();
+            let secondary = with_popup_scale(Some(1.0), || {
+                assert_eq!(crate::ui::sc(34), 68);
+                measure()
+            });
+            assert_eq!((owner.1, secondary.1), (68, 34));
+            assert_eq!(measure(), owner);
+            assert!(owner.0 - 152 > secondary.0 - 76); // measured label, excluding row padding
+            DestroyMenu(menu);
+            ITEMS.with_borrow_mut(Vec::clear);
+        }
+    }
 
     #[test]
     fn owner_drawn_rows_also_expose_native_menu_text() {

@@ -5,6 +5,7 @@
 use super::*;
 use std::{
     ffi::c_void,
+    rc::Rc,
     sync::{
         Mutex, OnceLock,
         atomic::AtomicBool,
@@ -21,14 +22,19 @@ static DEF_READING: AtomicBool = AtomicBool::new(false);
 /// Running Memory integrity (HVCI) state from `Win32_DeviceGuard` (fallback: initial registry state captured once).
 static HVCI_RUNNING: OnceLock<Option<bool>> = OnceLock::new();
 static HVCI_BOOT_FALLBACK: OnceLock<Option<bool>> = OnceLock::new();
-thread_local! { static VIEW: std::cell::Cell<SecView> = const { std::cell::Cell::new(SecView::Home) }; }
+thread_local! {
+    static VIEW: std::cell::Cell<SecView> = const { std::cell::Cell::new(SecView::Home) };
+    /// The cards as they were last read, for the frames of a hover or a scroll.
+    static CARDS: RefCell<Option<Rc<Vec<CardInfo>>>> = const { RefCell::new(None) };
+}
 
 const NO_WINDOW: u32 = 0x0800_0000;
 const DEFENDER: &str = r"SOFTWARE\Microsoft\Windows Defender";
 const FW_BASE: &str = r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy";
 const EXPLORER_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer";
 const SYSTEM_POL: &str = r"SOFTWARE\Policies\Microsoft\Windows\System";
-const EDGE_KEY: &str = r"Software\Microsoft\Edge";
+const EDGE_SMARTSCREEN_KEY: &str = r"Software\Microsoft\Edge\SmartScreenEnabled";
+const EDGE_PUA_KEY: &str = r"Software\Microsoft\Edge\SmartScreenPuaEnabled";
 const EDGE_POL: &str = r"SOFTWARE\Policies\Microsoft\Edge";
 const HVCI_KEY: &str = r"SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity";
 const LSA_KEY: &str = r"SYSTEM\CurrentControlSet\Control\Lsa";
@@ -110,13 +116,31 @@ pub(super) fn close_view() {
 }
 
 pub(super) fn page_title() -> String {
-    match VIEW.get() {
-        SecView::Home => t!("Безопасность", "Security at a glance", ja: "セキュリティの概要", pt: "Segurança em detalhes", zh: "安全概览", es: "Seguridad de un vistazo", de: "Sicherheit auf einen Blick", fr: "Sécurité en un coup d’œil", tr: "Bir bakışta güvenlik", tw: "安全性概覽", ko: "한눈에 보는 보안", uk: "Огляд безпеки").into(),
-        SecView::Threats => t!("Защита от вирусов и угроз", "Virus & threat protection", ja: "ウイルスと脅威の防止", pt: "Proteção contra vírus e ameaças", zh: "病毒和威胁防护", es: "Protección contra virus y amenazas", de: "Viren- & Bedrohungsschutz", fr: "Protection contre les virus et menaces", tr: "Virüs ve tehdit koruması", tw: "病毒與威脅防護", ko: "바이러스 및 위협 방지", uk: "Захист від вірусів і загроз").into(),
-        SecView::Firewall => t!("Брандмауэр и защита сети", "Firewall & network protection", ja: "ファイアウォールとネットワーク保護", pt: "Firewall e proteção de rede", zh: "防火墙和网络保护", es: "Firewall y protección de red", de: "Firewall & Netzwerkschutz", fr: "Pare-feu et protection réseau", tr: "Güvenlik duvarı ve ağ koruması", tw: "防火牆與網路防護", ko: "방화벽 및 네트워크 보호", uk: "Брандмауер і захист мережі").into(),
-        SecView::AppBrowser => t!("Управление приложениями и браузером", "App & browser control", ja: "アプリとブラウザー コントロール", pt: "Controle de aplicativos e navegador", zh: "应用和浏览器控制", es: "Control de aplicaciones y navegador", de: "App- & Browsersteuerung", fr: "Contrôle des applications et du navigateur", tr: "Uygulama ve tarayıcı denetimi", tw: "應用程式與瀏覽器控制", ko: "앱 및 브라우저 컨트롤", uk: "Керування програмами та браузером").into(),
-        SecView::Device => t!("Безопасность устройства", "Device security", ja: "デバイス セキュリティ", pt: "Segurança do dispositivo", zh: "设备安全性", es: "Seguridad del dispositivo", de: "Gerätesicherheit", fr: "Sécurité de l’appareil", tr: "Cihaz güvenliği", tw: "裝置安全性", ko: "장치 보안", uk: "Безпека пристрою").into(),
-        SecView::History => t!("Журнал защиты", "Protection history", ja: "保護の履歴", pt: "Histórico de proteção", zh: "保护历史记录", es: "Historial de protección", de: "Schutzverlauf", fr: "Historique de protection", tr: "Koruma geçmişi", tw: "保護歷程記錄", ko: "보호 기록", uk: "Журнал захисту").into(),
+    title_of(VIEW.get())
+}
+
+const VIEWS: [SecView; 5] = [SecView::Threats, SecView::Firewall, SecView::AppBrowser, SecView::Device, SecView::History];
+
+/// The titles of the sub-pages, for the search.
+pub(super) fn view_titles() -> Vec<String> {
+    VIEWS.into_iter().map(title_of).collect()
+}
+
+/// Opens the sub-page with this title (none has an empty one: the cards stay).
+pub(super) fn open_view(title: &str) {
+    if let Some(v) = VIEWS.into_iter().find(|&v| title_of(v) == title) {
+        VIEW.set(v);
+    }
+}
+
+fn title_of(view: SecView) -> String {
+    match view {
+        SecView::Home => t!("Безопасность", "Security at a glance", ar: "الأمان في لمحة", ja: "セキュリティの概要", pt: "Segurança em detalhes", zh: "安全概览", es: "Seguridad de un vistazo", de: "Sicherheit auf einen Blick", fr: "Sécurité en un coup d’œil", tr: "Bir bakışta güvenlik", tw: "安全性概覽", ko: "한눈에 보는 보안", uk: "Огляд безпеки").into(),
+        SecView::Threats => t!("Защита от вирусов и угроз", "Virus & threat protection", ar: "الحماية من الفيروسات والمخاطر", ja: "ウイルスと脅威の防止", pt: "Proteção contra vírus e ameaças", zh: "病毒和威胁防护", es: "Protección contra virus y amenazas", de: "Viren- & Bedrohungsschutz", fr: "Protection contre les virus et menaces", tr: "Virüs ve tehdit koruması", tw: "病毒與威脅防護", ko: "바이러스 및 위협 방지", uk: "Захист від вірусів і загроз").into(),
+        SecView::Firewall => t!("Брандмауэр и защита сети", "Firewall & network protection", ar: "جدار الحماية وحماية الشبكة", ja: "ファイアウォールとネットワーク保護", pt: "Firewall e proteção de rede", zh: "防火墙和网络保护", es: "Firewall y protección de red", de: "Firewall & Netzwerkschutz", fr: "Pare-feu et protection réseau", tr: "Güvenlik duvarı ve ağ koruması", tw: "防火牆與網路防護", ko: "방화벽 및 네트워크 보호", uk: "Брандмауер і захист мережі").into(),
+        SecView::AppBrowser => t!("Управление приложениями и браузером", "App & browser control", ar: "التحكم في التطبيقات والمستعرض", ja: "アプリとブラウザー コントロール", pt: "Controle de aplicativos e navegador", zh: "应用和浏览器控制", es: "Control de aplicaciones y navegador", de: "App- & Browsersteuerung", fr: "Contrôle des applications et du navigateur", tr: "Uygulama ve tarayıcı denetimi", tw: "應用程式與瀏覽器控制", ko: "앱 및 브라우저 컨트롤", uk: "Керування програмами та браузером").into(),
+        SecView::Device => t!("Безопасность устройства", "Device security", ar: "أمان الجهاز", ja: "デバイス セキュリティ", pt: "Segurança do dispositivo", zh: "设备安全性", es: "Seguridad del dispositivo", de: "Gerätesicherheit", fr: "Sécurité de l’appareil", tr: "Cihaz güvenliği", tw: "裝置安全性", ko: "장치 보안", uk: "Безпека пристрою").into(),
+        SecView::History => t!("Журнал защиты", "Protection history", ar: "محفوظات الحماية", ja: "保護の履歴", pt: "Histórico de proteção", zh: "保护历史记录", es: "Historial de protección", de: "Schutzverlauf", fr: "Historique de protection", tr: "Koruma geçmişi", tw: "保護歷程記錄", ko: "보호 기록", uk: "Журнал захисту").into(),
     }
 }
 
@@ -135,13 +159,14 @@ mod ops;
 mod paint;
 mod rows;
 mod status;
+mod title_fit;
 mod wmi;
 
-pub(super) use cards::{card_at, click_card, home_max_scroll};
+pub(super) use cards::{all_good, card_at, card_count, card_rect, click_card, home_max_scroll, stale};
 pub(super) use defender::{add_exclusion, defender, open_uri, remove_exclusion, restore, toggle, toggle_defender};
 pub(super) use ops::run_cli;
-pub(super) use paint::paint_home;
-pub(super) use rows::rows;
+pub(super) use paint::{paint_home, subtitle};
+pub(super) use rows::{on_label, rows};
 pub(super) use status::{edge_smartscreen_on, pua_on};
 
 #[cfg(test)]
@@ -240,47 +265,62 @@ mod tests {
     }
 
     #[test]
-    fn card_grid_lays_out_4x2_and_2x4_without_overlap() {
-        for cw in [940, 620] {
-            let rects: Vec<RECT> = (0..8).map(|i| card_rect(i, cw, 96, 0)).collect();
-            for (i, a) in rects.iter().enumerate() {
-                assert!(a.left >= 0 && a.right <= cw && a.top >= 110 && a.bottom > a.top);
-                for b in &rects[i + 1..] {
-                    let disjoint = a.right <= b.left || b.right <= a.left || a.bottom <= b.top || b.bottom <= a.top;
-                    assert!(disjoint, "cards overlapped at cw={cw}");
+    fn cards_stay_in_the_content_column_and_are_hit_where_they_are_drawn() {
+        for (w, cols) in [(680, 2), (940, 3), (1200, 4)] {
+            for dpi in [96, 120, 144, 192] {
+                let (cw, ch) = (w * dpi / 96, 620 * dpi / 96);
+                let (cl, cr) = col(cw, dpi);
+                let rects: Vec<RECT> = (0..8).map(|i| card_rect(i, cw, dpi, 0)).collect();
+                assert_eq!(rects.iter().filter(|r| r.top == rects[0].top).count(), cols, "at {w}");
+                for (i, a) in rects.iter().enumerate() {
+                    assert!(a.left >= cl && a.right <= cr && a.top >= HEAD * dpi / 96 && a.bottom > a.top, "card {i} off the column at {w}, dpi {dpi}");
+                    for b in &rects[i + 1..] {
+                        let disjoint = a.right <= b.left || b.right <= a.left || a.bottom <= b.top || b.bottom <= a.top;
+                        assert!(disjoint, "cards overlapped at {w}, dpi {dpi}");
+                    }
+                    assert_eq!(card_at(cw, dpi, 0, (a.left + a.right) / 2, (a.top + a.bottom) / 2), Some(i));
                 }
+                assert_eq!(card_at(cw, dpi, 0, SIDE * dpi / 96 - 4, rects[0].top + 10), None);
+                assert_eq!(card_at(cw, dpi, 0, rects[0].left + 10, 40), None);
+                assert_eq!(home_max_scroll(cw, ch, dpi) > 0, cols < 4);
             }
-            let r0 = rects[0];
-            assert_eq!(card_at(cw, 96, 0, r0.left + 10, r0.top + 10), Some(0));
-            assert_eq!(card_at(cw, 96, 0, r0.left + 10, 40), None);
         }
-        assert_eq!(home_max_scroll(940, 620, 96), 0);
     }
 
     #[test]
-    fn list_layout_cards_stay_right_of_the_sidebar_and_fit_the_content_column() {
-        LIST_LAYOUT.set(true);
-        for dpi in [96, 120, 144, 192] {
-            let (cw, ch) = (940 * dpi / 96, 620 * dpi / 96);
-            let side = SIDE * dpi / 96;
-            let (cl, cr) = col(cw, dpi);
-            let rects: Vec<RECT> = (0..8).map(|i| card_rect(i, cw, dpi, 0)).collect();
-            for (i, a) in rects.iter().enumerate() {
-                assert!(a.left >= side && a.left >= cl && a.right <= cr && a.right <= cw, "card {i} off the column at dpi={dpi}: {}-{}", a.left, a.right);
-                for b in &rects[i + 1..] {
-                    let disjoint = a.right <= b.left || b.right <= a.left || a.bottom <= b.top || b.bottom <= a.top;
-                    assert!(disjoint, "cards overlapped at dpi={dpi}");
+    fn edge_flag_on_respects_policy_and_user_default_value() {
+        use super::status::edge_flag_on;
+        assert!(!edge_flag_on(Some(0), None));
+        assert!(!edge_flag_on(Some(0), Some(1)));
+        assert!(!edge_flag_on(Some(0), Some(0)));
+        assert!(!edge_flag_on(None, Some(0)));
+        assert!(edge_flag_on(None, None));
+        assert!(edge_flag_on(None, Some(1)));
+        assert!(edge_flag_on(Some(1), Some(1)));
+        assert!(edge_flag_on(Some(1), Some(0)));
+        assert!(edge_flag_on(Some(1), None));
+        assert!(edge_flag_on(Some(2), Some(0)));
+    }
+
+    #[test]
+    fn hkcu_default_dword_round_trips() {
+        use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RegDeleteKeyW, RegDeleteTreeW};
+        struct KeyGuard(String);
+        impl Drop for KeyGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    RegDeleteTreeW(HKEY_CURRENT_USER, sys::wide(&self.0).as_ptr());
+                    // Remove the parent only if empty (fails harmlessly when other subkeys exist).
+                    RegDeleteKeyW(HKEY_CURRENT_USER, sys::wide(r"Software\WinRust").as_ptr());
                 }
             }
-            let r0 = rects[0];
-            assert_eq!(card_at(cw, dpi, 0, r0.left + 10, r0.top + 10), Some(0));
-            // every card is clickable where it is drawn, and the sidebar area hits no card
-            for (i, r) in rects.iter().enumerate() {
-                assert_eq!(card_at(cw, dpi, 0, (r.left + r.right) / 2, (r.top + r.bottom) / 2), Some(i));
-            }
-            assert_eq!(card_at(cw, dpi, 0, side - 4, rects[0].top + 10), None);
-            assert!(home_max_scroll(cw, ch, dpi) > 0); // 2 columns of 4 rows no longer fit the default window height
         }
-        LIST_LAYOUT.set(false);
+        let key = format!(r"Software\WinRust\test-edge-smartscreen-{}", std::process::id());
+        let _guard = KeyGuard(key.clone());
+        assert_eq!(sys::dword(HKEY_CURRENT_USER, &key, ""), None);
+        assert!(sys::set_hkcu_dword(&key, "", 0));
+        assert_eq!(sys::dword(HKEY_CURRENT_USER, &key, ""), Some(0));
+        assert!(sys::set_hkcu_dword(&key, "", 1));
+        assert_eq!(sys::dword(HKEY_CURRENT_USER, &key, ""), Some(1));
     }
 }

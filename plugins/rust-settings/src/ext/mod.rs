@@ -1,17 +1,21 @@
 //! Proxy, VPN, disk cleanup, Night Light, and installed programs helpers.
 
+mod app_sizes;
 mod apps;
 mod cleanup;
 mod night;
 mod proxy_vpn;
+mod sched;
 
-pub use apps::{App, programs, uninstall};
-pub use cleanup::{TEMP_BYTES, bin_text, clean_temp, empty_bin, measure_bin, measure_temp, temp_text};
-pub use night::{NIGHT_STEPS, night_helper, night_kelvin, night_text, set_night};
+pub use app_sizes::{kb_of as app_kb, measure as measure_app_sizes};
+pub use apps::{App, read_programs, take_programs, uninstall};
+pub use cleanup::{bin_text, clean_temp, empty_bin, measure_bin, measure_temp, temp_text};
+pub use night::{NIGHT, NIGHT_STEPS, night_helper, night_kelvin, night_text, set_night};
 pub use proxy_vpn::{
     INET, Vpn, dial, hang_up, pac_text, proxy_changed, proxy_text, set_proxy, valid_pac,
     valid_proxy, vpns,
 };
+pub use sched::{schedule_text, submit_schedule};
 
 pub(super) fn utf16(s: &[u16]) -> String {
     let n = s.iter().position(|&c| c == 0).unwrap_or(s.len());
@@ -21,10 +25,21 @@ pub(super) fn utf16(s: &[u16]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::apps::{expand, icon_spec, packed_guid, split_uninstall_cmd, uninstaller_exe};
-    use super::cleanup::{clean_dir, dir_bytes};
+    use super::apps::{Read, begin_read, expand, finish_read, icon_spec, packed_guid, removal_cmd, split_uninstall_cmd, uninstaller_exe};
     use super::night::{Base, calibrated, gains, neutral, ramp, ramp_toward};
-    use std::time::Duration;
+
+    #[test]
+    fn a_list_read_for_an_earlier_visit_is_dropped() {
+        let read = std::sync::Mutex::new(Read::default());
+        let first = begin_read(&read);
+        let second = begin_read(&read);
+        assert!(!finish_read(&read, first, vec![]));
+        assert!(read.lock().unwrap().1.is_none());
+        assert!(finish_read(&read, second, vec![]));
+        assert!(read.lock().unwrap().1.is_some());
+        begin_read(&read);
+        assert!(read.lock().unwrap().1.is_none()); // opened again: the page waits for the new list
+    }
 
     #[test]
     fn proxy_and_pac_addresses_are_checked() {
@@ -59,19 +74,6 @@ mod tests {
         assert!(full < half && half < 65535);
         assert_eq!(ramp_toward(2500, 0.0)[2][255], 65535);
         assert_eq!(ramp_toward(2500, 1.0), ramp(2500));
-    }
-
-    #[test]
-    fn cleaning_removes_old_files_and_empty_folders_and_counts_them() {
-        let d = std::env::temp_dir().join(format!("rs-clean-test-{}", std::process::id()));
-        std::fs::create_dir_all(d.join("sub/deeper")).unwrap();
-        std::fs::write(d.join("a.tmp"), [0u8; 10]).unwrap();
-        std::fs::write(d.join("sub/deeper/b.tmp"), [0u8; 5]).unwrap();
-        assert_eq!(dir_bytes(&d, Duration::from_secs(3600)), 0); // too new for a real clean
-        assert_eq!(dir_bytes(&d, Duration::ZERO), 15);
-        assert_eq!(clean_dir(&d, Duration::ZERO), (15, 2));
-        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0);
-        std::fs::remove_dir(&d).unwrap();
     }
 
     #[test]
@@ -122,6 +124,26 @@ mod tests {
     }
 
     #[test]
+    fn windows_installer_packages_are_removed_not_changed() {
+        let key = "{688F0A74-4BAE-4779-9376-6687132B0239}";
+        let cmd = |s: &str| removal_cmd(s.replace("KEY", key), key).replace(key, "KEY");
+        for s in ["MsiExec.exe /IKEY", "msiexec.exe /iKEY", " MSIEXEC.EXE  /I  KEY ", r#""MsiExec.exe" /I "KEY""#] {
+            assert_eq!(cmd(s), "MsiExec.exe /XKEY", "{s}");
+        }
+        assert_eq!(removal_cmd(format!("MsiExec.exe /I{}", key.to_lowercase()), key), format!("MsiExec.exe /X{key}"));
+        // already a removal, more than the bare command, another product, a package file, another program: as registered
+        for s in [
+            "MsiExec.exe /XKEY", "MsiExec.exe /IKEY REMOVE=ALL", "MsiExec.exe /IKEY /qb", "MsiExec.exe /IKEY TRANSFORMS=:inst1.mst",
+            "MsiExec.exe /I{90120000-0030-0000-0000-0000000FF1CE}", r"MsiExec.exe /I C:\a\setup.msi", "MsiExec.exe /package KEY",
+            r"C:\WINDOWS\SysWOW64\msiexec.exe /package KEY /uninstall {90120000-0030-0000-0000-0000000FF1CE} /qb+",
+            r"C:\App\MyMsiExec.exe /IKEY", r"C:\App\remove.exe MsiExec.exe /IKEY",
+        ] {
+            assert_eq!(cmd(s), s);
+        }
+        assert_eq!(removal_cmd("MsiExec.exe /IWinRust".into(), "WinRust"), "MsiExec.exe /IWinRust"); // not Windows Installer's own key
+    }
+
+    #[test]
     fn msi_product_codes_pack_like_windows_installer() {
         assert_eq!(packed_guid("{90120000-0030-0000-0000-0000000FF1CE}").as_deref(), Some("00002109030000000000000000F01FEC"));
         assert_eq!(packed_guid("WinRust"), None);
@@ -132,6 +154,7 @@ mod tests {
 #[cfg(test)]
 mod live {
     use super::*;
+    use super::apps::programs;
     use super::cleanup::bin_bytes;
 
     #[test]
@@ -156,7 +179,7 @@ mod bin_tests {
         assert!(!begin_bin(&slot), "already measuring");
         assert!(finish_bin(&slot, 4096));
         assert_eq!(slot.load(Relaxed), 4096);
-        assert!(!begin_bin(&slot), "already cached");
+        assert!(begin_bin(&slot), "the next visit counts again");
 
         // emptying while a slow query is in flight wins over the stale result
         let raced = AtomicU64::new(BIN_UNSET);
@@ -164,7 +187,6 @@ mod bin_tests {
         raced.store(0, Relaxed);
         assert!(!finish_bin(&raced, 999_999));
         assert_eq!(raced.load(Relaxed), 0);
-        assert!(!begin_bin(&raced), "emptied bin stays cached at 0");
     }
 
     #[test]

@@ -172,9 +172,31 @@ pub(super) fn taskband(skip: &mut Vec<HWND>, code: WPARAM, w: HWND, alive: impl 
     true
 }
 
-pub(super) unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+/// How SHQueryUserNotificationState asks the taskbar whether the user may be disturbed; the answer is a QUNS_ value. Left
+/// unanswered it says 0, and programs (this bar too, see `notif::welcome`) then keep their notifications to themselves.
+const NOTIFY_STATE: u32 = 0x4EF;
+
+fn notify_state(explorer: usize, fullscreen: bool, quiet: bool) -> LRESULT {
+    match explorer {
+        0 if fullscreen => 2, // QUNS_BUSY
+        0 if quiet => 6,      // QUNS_QUIET_TIME
+        0 => 5,               // QUNS_ACCEPTS_NOTIFICATIONS
+        said => said as LRESULT,
+    }
+}
+
+pub(crate) unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if msg == SET_OVERLAY {
         set_overlay(wp as HWND, lp as HICON);
+        return 0;
+    }
+    if msg == progress::SET_VALUE || msg == progress::SET_STATE {
+        progress::receive(msg, wp as HWND, lp);
+        return 0;
+    }
+    if msg == THUMBBAR_ADD || msg == THUMBBAR_UPDATE {
+        // the app's own buttons under its preview (#1813); S_OK either way, as the taskbar answers
+        crate::thumbs::thumbbar::receive(wp as HWND, lp, msg == THUMBBAR_ADD);
         return 0;
     }
     if msg != 0 && msg == SH_MSG.get() {
@@ -187,6 +209,13 @@ pub(super) unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM,
             }
         }
         return 0;
+    }
+    if msg == NOTIFY_STATE {
+        let (other, mut said) = (find_other("Shell_TrayWnd"), 0usize);
+        if !other.is_null() {
+            SendMessageTimeoutW(other, msg, wp, lp, SMTO_ABORTIFHUNG, 300, &mut said);
+        }
+        return notify_state(said, FULLSCREEN.load(Relaxed), quiet::on());
     }
     if msg == WM_COPYDATA {
         let c = &*(lp as *const Cds);
@@ -215,7 +244,7 @@ pub(super) unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM,
         let other = find_other("Shell_TrayWnd");
         if !other.is_null() {
             let mut r = 0usize;
-            SendMessageTimeoutW(other, msg, wp, lp, SMTO_ABORTIFHUNG, 2000, &mut r);
+            SendMessageTimeoutW(other, msg, wp, lp, SMTO_ABORTIFHUNG, 300, &mut r);
             return r as LRESULT;
         }
         if c.dw == 0 && c.cb >= 0x34 && !c.p.is_null() {
@@ -226,3 +255,11 @@ pub(super) unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM,
     DefWindowProcW(hwnd, msg, wp, lp)
 }
 
+#[cfg(test)]
+#[test]
+fn programs_may_notify_unless_explorer_or_the_bar_knows_better() {
+    assert_eq!(notify_state(0, false, false), 5);
+    assert_eq!(notify_state(0, true, true), 2);
+    assert_eq!(notify_state(0, false, true), 6);
+    assert_eq!(notify_state(4, false, false), 4); // Explorer knows of a presentation
+}

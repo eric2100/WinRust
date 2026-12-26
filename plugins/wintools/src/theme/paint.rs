@@ -1,4 +1,4 @@
-use super::{MENU, fill, label, strip, ui_font};
+use super::{MENU, fill, label, strip, tab_cross, ui_font};
 use crate::{draw, gui::*};
 use windows_sys::Win32::{
     Graphics::Gdi::*,
@@ -8,22 +8,27 @@ use winrust_common::style::{self, pal};
 
 pub(super) fn draw_menu(d: &DRAWITEMSTRUCT) {
     let p = pal();
-    let text = MENU.with_borrow(|m| m.get(d.itemData).cloned()).unwrap_or_default();
+    let (text, gutter) = MENU.with_borrow(|m| m.get(d.itemData).cloned()).unwrap_or_default();
     let hot = d.itemState & (ODS_SELECTED | ODS_HOTLIGHT) != 0;
+    let checked = d.itemState & ODS_CHECKED != 0;
     fill(d.hDC, &d.rcItem, if hot { p.hover } else { p.bg });
     if text.is_empty() {
         let mid = (d.rcItem.top + d.rcItem.bottom) / 2;
         return fill(d.hDC, &RECT { top: mid, bottom: mid + 1, ..d.rcItem }, p.line);
     }
     let (name, key) = text.split_once('\t').unwrap_or((&text, ""));
-    let r = RECT { left: d.rcItem.left + px(8), right: d.rcItem.right - px(8), ..d.rcItem };
+    let pad = if gutter { px(22) } else { px(8) };
+    let r = RECT { left: d.rcItem.left + pad, right: d.rcItem.right - px(8), ..d.rcItem };
     unsafe { SelectObject(d.hDC, ui_font()) };
+    if checked {
+        label(d.hDC, "✓", RECT { left: d.rcItem.left + px(6), right: d.rcItem.left + px(20), ..d.rcItem }, p.text, DT_CENTER);
+    }
     label(d.hDC, name, r, p.text, DT_LEFT);
     label(d.hDC, key, r, p.dim, DT_RIGHT);
 }
 
 pub(super) fn measure_menu(h: HWND, m: &mut MEASUREITEMSTRUCT) {
-    let text = MENU.with_borrow(|v| v.get(m.itemData).cloned()).unwrap_or_default();
+    let (text, gutter) = MENU.with_borrow(|v| v.get(m.itemData).cloned()).unwrap_or_default();
     let expanded = text.replace('\t', "    ");
     let (cx, cy) = unsafe {
         let dc = GetDC(h);
@@ -33,7 +38,7 @@ pub(super) fn measure_menu(h: HWND, m: &mut MEASUREITEMSTRUCT) {
         ReleaseDC(h, dc);
         sz
     };
-    m.itemWidth = (cx + px(16)) as u32;
+    m.itemWidth = (cx + if gutter { px(30) } else { px(16) }) as u32;
     m.itemHeight = if text.is_empty() { px(9) } else { cy + px(8) } as u32;
 }
 
@@ -65,8 +70,9 @@ pub(super) fn draw_button(c: &NMCUSTOMDRAW) -> Option<LRESULT> {
                 draw::round(c.hdc, &RECT { bottom: c.rc.bottom - px(4), ..c.rc }, radius, mix(s, p.bg, level * 0.8), None);
             }
             let ink = if active { p.text } else { mix(p.dim, p.text, level) };
-            label(c.hdc, &caption, RECT { left: c.rc.left + px(12), right: c.rc.right - px(30), ..c.rc }, ink, DT_LEFT | DT_NOPREFIX | DT_END_ELLIPSIS);
-            if active || level > 0.0 {
+            let cross = tab_cross(c.rc.right - c.rc.left, active);
+            label(c.hdc, &caption, RECT { left: c.rc.left + px(12), right: c.rc.right - px(if cross { 30 } else { 4 }), ..c.rc }, ink, DT_LEFT | DT_NOPREFIX | DT_END_ELLIPSIS);
+            if cross && (active || level > 0.0) {
                 draw::glyph(c.hdc, "\u{E8BB}", RECT { left: c.rc.right - px(30), right: c.rc.right - px(8), ..c.rc }, p.dim, 7);
             }
         }
@@ -77,7 +83,8 @@ pub(super) fn draw_button(c: &NMCUSTOMDRAW) -> Option<LRESULT> {
             if t > 0.0 {
                 draw::round(c.hdc, &c.rc, radius, mix(base, p.hover, t), None);
             }
-            label(c.hdc, &caption, c.rc, p.text, DT_CENTER | DT_NOPREFIX);
+            let ink = if c.uItemState & CDIS_DISABLED != 0 { mix(p.bg, p.text, 0.35) } else { p.text };
+            label(c.hdc, &caption, c.rc, ink, DT_CENTER | DT_NOPREFIX);
         }
         KIND_ACCENT => {
             fill(c.hdc, &c.rc, p.bg);
@@ -98,6 +105,27 @@ pub(super) fn draw_button(c: &NMCUSTOMDRAW) -> Option<LRESULT> {
         }
     }
     Some(CDRF_SKIPDEFAULT as LRESULT)
+}
+
+/// DarkMode_Explorer has no edge for an edit box or a list box and Windows draws a thick white one: this puts the grey line of the other boxes there.
+pub(super) unsafe extern "system" fn edge_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _: usize, _: usize) -> LRESULT {
+    let done = unsafe { DefSubclassProc(h, msg, wp, lp) };
+    if msg == WM_NCPAINT && !style::style().light() && unsafe { GetWindowLongW(h, GWL_EXSTYLE) } as u32 & WS_EX_CLIENTEDGE != 0 {
+        unsafe {
+            let mut r: RECT = std::mem::zeroed();
+            GetWindowRect(h, &mut r);
+            OffsetRect(&mut r, -r.left, -r.top);
+            let dc = GetWindowDC(h);
+            for colour in [0x9B9B9B, pal().bg] {
+                let b = CreateSolidBrush(colour);
+                FrameRect(dc, &r, b);
+                DeleteObject(b);
+                InflateRect(&mut r, -1, -1);
+            }
+            ReleaseDC(h, dc);
+        }
+    }
+    done
 }
 
 /// On the list view: its header reports custom draw to the list, not to the main window.

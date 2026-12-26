@@ -43,9 +43,9 @@ pub(super) fn health_code(provider: u32) -> Option<i32> {
 
 pub(super) fn health(provider: u32) -> String {
     match health_code(provider) {
-        Some(0) => t!("В порядке", "OK", ja: "正常", pt: "OK", zh: "正常", es: "Correcto", de: "In Ordnung", fr: "OK", tr: "Sorun yok", tw: "正常", ko: "정상", uk: "У порядку").into(),
-        Some(_) => t!("Требует внимания", "Needs attention", ja: "要確認", pt: "Requer atenção", zh: "需要注意", es: "Requiere atención", de: "Aufmerksamkeit erforderlich", fr: "Attention requise", tr: "Dikkat gerekiyor", tw: "需要注意", ko: "확인 필요", uk: "Потребує уваги").into(),
-        None => t!("Неизвестно", "Unknown", ja: "不明", pt: "Desconhecido", zh: "未知", es: "Desconocido", de: "Unbekannt", fr: "Inconnu", tr: "Bilinmiyor", tw: "未知", ko: "알 수 없음", uk: "Невідомо").into(),
+        Some(0) => t!("В порядке", "OK", ar: "موافق", ja: "正常", pt: "OK", zh: "正常", es: "Correcto", de: "In Ordnung", fr: "OK", tr: "Sorun yok", tw: "正常", ko: "정상", uk: "У порядку").into(),
+        Some(_) => t!("Требует внимания", "Needs attention", ar: "يحتاج إلى انتباه", ja: "要確認", pt: "Requer atenção", zh: "需要注意", es: "Requiere atención", de: "Aufmerksamkeit erforderlich", fr: "Attention requise", tr: "Dikkat gerekiyor", tw: "需要注意", ko: "확인 필요", uk: "Потребує уваги").into(),
+        None => t!("Неизвестно", "Unknown", ar: "غير معروف", ja: "不明", pt: "Desconhecido", zh: "未知", es: "Desconocido", de: "Unbekannt", fr: "Inconnu", tr: "Bilinmiyor", tw: "未知", ko: "알 수 없음", uk: "Невідомо").into(),
     }
 }
 
@@ -64,18 +64,22 @@ pub(crate) fn smartscreen_on() -> Option<bool> {
     Some(sys::string(HKEY_LOCAL_MACHINE, EXPLORER_KEY, "SmartScreenEnabled").is_none_or(|v| v != "Off"))
 }
 
+pub(super) fn edge_flag_on(policy: Option<u32>, user: Option<u32>) -> bool {
+    policy.map_or(user != Some(0), |v| v != 0)
+}
+
 pub(crate) fn edge_smartscreen_on() -> Option<bool> {
-    if sys::dword(HKEY_LOCAL_MACHINE, EDGE_POL, "SmartScreenEnabled") == Some(0) {
-        return Some(false);
-    }
-    Some(sys::dword(HKEY_CURRENT_USER, EDGE_KEY, "SmartScreenEnabled") != Some(0))
+    Some(edge_flag_on(
+        sys::dword(HKEY_LOCAL_MACHINE, EDGE_POL, "SmartScreenEnabled"),
+        sys::dword(HKEY_CURRENT_USER, EDGE_SMARTSCREEN_KEY, ""),
+    ))
 }
 
 pub(crate) fn edge_pua_on() -> Option<bool> {
-    if sys::dword(HKEY_LOCAL_MACHINE, EDGE_POL, "SmartScreenPuaEnabled") == Some(0) {
-        return Some(false);
-    }
-    Some(sys::dword(HKEY_CURRENT_USER, EDGE_KEY, "SmartScreenPuaEnabled") != Some(0))
+    Some(edge_flag_on(
+        sys::dword(HKEY_LOCAL_MACHINE, EDGE_POL, "SmartScreenPuaEnabled"),
+        sys::dword(HKEY_CURRENT_USER, EDGE_PUA_KEY, ""),
+    ))
 }
 
 pub(crate) fn pua_on() -> Option<bool> {

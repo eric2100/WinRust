@@ -1,14 +1,23 @@
 //! Backdrop screen capture, surface cache tracking, tracing, and rounded-corner masking.
 
 use super::*;
-use super::fade::{Cache, FADE_TIMER};
+use super::fade::{Cache, stop_if_idle};
 
-#[derive(Clone, Copy, Default, PartialEq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub(super) struct Area {
     pub(super) left: i32,
     pub(super) top: i32,
     pub(super) right: i32,
     pub(super) bottom: i32,
+}
+
+/// Backdrop capture rectangle for a surface: the main bar spans its own monitor horizontally (so width changes do not
+/// trigger a fresh `BitBlt`), never unrelated monitors on the virtual screen.
+pub(super) fn bar_capture_area(need: Area, is_main_bar: bool, monitor: [i32; 4]) -> Area {
+    if !is_main_bar || monitor[2] <= monitor[0] {
+        return need;
+    }
+    Area { left: need.left.min(monitor[0]), right: need.right.max(monitor[2]), ..need }
 }
 
 thread_local! {
@@ -36,11 +45,9 @@ pub(crate) fn home(at: Option<(i32, i32)>) {
 /// Forgets a window that closed.
 pub(crate) fn forget(hwnd: HWND) {
     CACHE.with_borrow_mut(|c| c.remove(&(hwnd as isize)));
-    unsafe {
-        if IsWindow(hwnd) != 0 {
-            KillTimer(hwnd, FADE_TIMER);
-        }
-    }
+    aside(hwnd, false);
+    super::tilt_fill::forget_tilt(hwnd);
+    unsafe { stop_if_idle() };
 }
 
 unsafe fn grab(r: Area) -> Vec<u32> {
@@ -74,27 +81,78 @@ unsafe fn grab(r: Area) -> Vec<u32> {
     px
 }
 
-static ASIDE: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+/// Set of windows excluded from backdrop glass captures (notches, docks) so multiple surfaces never bake
+/// into each other's glass.
+#[derive(Default)]
+pub(super) struct AsideSet(Vec<isize>);
 
-/// A window no glass sees behind itself (the dock's notch: the dock stands up over it, and would keep its icons as
-/// smudges in its glass).
-pub(crate) fn aside(hwnd: HWND) {
-    ASIDE.store(hwnd as isize, Relaxed);
-}
+impl AsideSet {
+    pub(super) const fn new() -> Self {
+        Self(Vec::new())
+    }
 
-/// Copies the screen for the glass of `hwnd` (`shown`: it is on screen, and is left out), without the window set aside.
-pub(super) unsafe fn grab_for(hwnd: HWND, shown: bool, r: Area) -> Vec<u32> {
-    let aside = ASIDE.load(Relaxed) as HWND;
-    let out = !aside.is_null() && aside != hwnd && IsWindowVisible(aside) != 0;
-    if out {
-        SetWindowDisplayAffinity(aside, 0x11);
-        if !shown {
-            windows_sys::Win32::Graphics::Dwm::DwmFlush();
+    pub(super) fn set(&mut self, id: isize, on: bool) -> bool {
+        if id == 0 {
+            return false;
+        }
+        if on {
+            if self.0.contains(&id) {
+                return false;
+            }
+            self.0.push(id);
+            true
+        } else {
+            let before = self.0.len();
+            self.0.retain(|&x| x != id);
+            self.0.len() != before
         }
     }
+
+    /// Excluded windows for a capture belonging to `owner` (never includes `owner` itself).
+    pub(super) fn for_capture(&self, owner: isize) -> Vec<isize> {
+        self.0.iter().copied().filter(|&id| id != 0 && id != owner).collect()
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn contains(&self, id: isize) -> bool {
+        self.0.contains(&id)
+    }
+}
+
+pub(super) static ASIDE: Mutex<AsideSet> = Mutex::new(AsideSet::new());
+
+/// Adds or removes a window no glass sees behind itself (notches, docks: one dock or shelf must not smudge another's
+/// glass).
+pub(crate) fn aside(hwnd: HWND, on: bool) {
+    ASIDE.lock().unwrap_or_else(|e| e.into_inner()).set(hwnd as isize, on);
+}
+
+/// Copies the screen for the glass of `hwnd` (`shown`: it is on screen, and is left out), without the windows set aside.
+pub(super) unsafe fn grab_for(hwnd: HWND, shown: bool, r: Area) -> Vec<u32> {
+    static ONE: Mutex<()> = Mutex::new(()); // two at once would put each other's windows back into the picture
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let excluded: Vec<HWND> = ASIDE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .for_capture(hwnd as isize)
+        .into_iter()
+        .map(|id| id as HWND)
+        .filter(|&w| !w.is_null() && IsWindowVisible(w) != 0)
+        .collect();
+    for &w in &excluded {
+        SetWindowDisplayAffinity(w, 0x11);
+    }
+    if !excluded.is_empty() && !shown {
+        windows_sys::Win32::Graphics::Dwm::DwmFlush();
+    }
     let px = if shown { grab_behind(hwnd, r) } else { grab(r) };
-    if out {
-        SetWindowDisplayAffinity(aside, 0);
+    for &w in &excluded {
+        SetWindowDisplayAffinity(w, 0);
     }
     px
 }
@@ -107,6 +165,45 @@ unsafe fn grab_behind(hwnd: HWND, r: Area) -> Vec<u32> {
     let px = grab(r);
     SetWindowDisplayAffinity(hwnd, 0);
     px
+}
+
+/// Keeps a new copy. The same picture as before (nothing moved behind the glass): the glass made from it stands.
+pub(super) fn keep(e: &mut Cache, at: Area, px: Vec<u32>) {
+    if e.cap != at || e.cap_px != px {
+        e.cap = at;
+        e.cap_px = px;
+        e.serial = SERIAL.fetch_add(1, Relaxed);
+    }
+}
+
+/// The copy asked for by `look_again`, once it is there.
+pub(super) fn take_look(e: &mut Cache) {
+    let Some((at, got)) = e.look.take() else { return };
+    match got.try_recv() {
+        Ok(px) => keep(e, at, px),
+        Err(TryRecvError::Empty) => e.look = Some((at, got)),
+        Err(TryRecvError::Disconnected) => {}
+    }
+}
+
+/// Copies the screen behind a surface that is on screen on a thread of its own: the copy waits for the compositor and
+/// takes 10 to 20 ms, frames the bar would drop. The old glass stays meanwhile; the surface is painted again when the
+/// copy is there. False when Windows refuses the thread.
+pub(super) fn look_again(e: &mut Cache, hwnd: HWND, at: Area) -> bool {
+    let (tx, got) = sync_channel(1);
+    let id = hwnd as isize;
+    let started = crate::shared::spawn(move || unsafe {
+        let t0 = std::time::Instant::now();
+        let px = grab_for(id as HWND, true, at);
+        trace("look", t0, at.right - at.left, at.bottom - at.top);
+        if tx.send(px).is_ok() {
+            InvalidateRect(id as HWND, std::ptr::null(), 0);
+        }
+    });
+    if started {
+        e.look = Some((at, got));
+    }
+    started
 }
 
 /// Timings for tuning: set WINRUST_GLASS_TRACE to a file name and every capture and render is written there.

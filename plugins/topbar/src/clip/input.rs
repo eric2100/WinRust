@@ -3,6 +3,7 @@
 use super::*;
 use super::actions::*;
 use super::draw::*;
+use windows_sys::Win32::System::SystemServices::MK_SHIFT;
 
 pub(super) unsafe fn on_lbutton_down(hw: HWND, lp: LPARAM) -> LRESULT {
     if ST.with_borrow_mut(|slot| slot.as_mut().and_then(|s| s.scroll_hint.take())).is_some() {
@@ -51,6 +52,18 @@ pub(super) unsafe fn on_lbutton_down(hw: HWND, lp: LPARAM) -> LRESULT {
         }
         return 0;
     }
+    let ink_hit = ST.with_borrow_mut(|slot| {
+        let s = slot.as_mut()?;
+        let palette = ink::palette(s)?;
+        let index = palette.hit(pt)?;
+        s.ink.choose(index);
+        s.ink.save();
+        Some(())
+    });
+    if ink_hit.is_some() {
+        InvalidateRect(hw, null(), 0);
+        return 0;
+    }
     let mut need_capture = false;
     let mut start_anim = false;
     ST.with_borrow_mut(|slot| {
@@ -58,12 +71,7 @@ pub(super) unsafe fn on_lbutton_down(hw: HWND, lp: LPARAM) -> LRESULT {
         if let (Some(tool), Some(sel)) = (s.tool, s.sel)
             && sel.contains(pt)
         {
-            s.active_stroke = Some(match tool {
-                Tool::Pen => Stroke::Pen(vec![pt]),
-                Tool::Rect => Stroke::Rect(pt, pt),
-                Tool::Arrow => Stroke::Arrow(pt, pt),
-                Tool::Blur => Stroke::Blur(pt, pt),
-            });
+            s.active_stroke = Some(ink::Mark { stroke: Stroke::begin(tool, pt), ink: s.ink });
             need_capture = true;
             return;
         }
@@ -86,6 +94,7 @@ pub(super) unsafe fn on_lbutton_down(hw: HWND, lp: LPARAM) -> LRESULT {
             if let Some(win_r) = ui::window_at(&s.windows, pt) {
                 s.sel = Some(win_r);
                 s.strokes.clear();
+                s.undone.clear();
                 s.tool = None;
                 s.sel_bar_at = Some(Instant::now());
                 start_anim = true;
@@ -96,6 +105,7 @@ pub(super) unsafe fn on_lbutton_down(hw: HWND, lp: LPARAM) -> LRESULT {
         s.sel = Some(Rect::from_corners(pt, pt));
         s.sel_bar_at = None;
         s.strokes.clear();
+        s.undone.clear();
         s.tool = None;
         need_capture = true;
     });
@@ -118,10 +128,7 @@ pub(super) unsafe fn on_mouse_move(hw: HWND, wp: WPARAM, lp: LPARAM) -> LRESULT 
         let bounds = Rect { left: 0, top: 0, right: s.w, bottom: s.h };
         let clamped = (pt.0.clamp(0, s.w), pt.1.clamp(0, s.h));
         if let Some(st) = s.active_stroke.as_mut() {
-            match st {
-                Stroke::Pen(pts) => pts.push(clamped),
-                Stroke::Rect(_, b) | Stroke::Arrow(_, b) | Stroke::Blur(_, b) => *b = clamped,
-            }
+            if wp as u32 & MK_SHIFT != 0 { st.stroke.extend_even(clamped) } else { st.stroke.extend(clamped) }
             s.cursor = IDC_CROSS;
             changed = true;
             return;
@@ -153,8 +160,9 @@ pub(super) unsafe fn on_mouse_move(hw: HWND, wp: WPARAM, lp: LPARAM) -> LRESULT 
             let inside = sb.bar.contains(pt);
             (inside, if inside { ui::hit_sel_bar(&sb, pt) } else { None })
         });
-        let over_ui = in_top || in_sel;
-        if ht.is_some() || hs.is_some() {
+        let over_ink = ink::palette(s).is_some_and(|p| p.hit(pt).is_some());
+        let over_ui = in_top || in_sel || over_ink;
+        if ht.is_some() || hs.is_some() || over_ink {
             cursor = IDC_HAND;
         } else if over_ui {
             cursor = IDC_ARROW;
@@ -208,6 +216,7 @@ pub(super) unsafe fn on_lbutton_up(hw: HWND) -> LRESULT {
             changed = true;
         }
         if let Some(st) = s.active_stroke.take() {
+            s.undone.clear();
             s.strokes.push(st);
             changed = true;
             return;
