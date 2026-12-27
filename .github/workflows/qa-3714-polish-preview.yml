@@ -31,73 +31,136 @@ jobs:
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
-          $id = [Security.Principal.WindowsIdentity]::GetCurrent()
-          $principal = [Security.Principal.WindowsPrincipal]::new($id)
-          if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Runner is not already administrative; stopping without attempting elevation.' }
-          $env:WINRUST_TEST_ROOT = Join-Path $env:RUNNER_TEMP 'winrust-3714-qa'
-          $langdir = Join-Path $env:WINRUST_TEST_ROOT 'WinRust'
-          New-Item -ItemType Directory -Force $langdir | Out-Null
-          [IO.File]::WriteAllText((Join-Path $langdir 'lang.txt'), 'pl', (New-Object System.Text.UTF8Encoding($false)))
-          Add-Type -AssemblyName System.Drawing
-          Add-Type @'
+          New-Item -ItemType Directory -Force qa-artifact | Out-Null
+          $log = Join-Path $pwd 'qa-artifact\diagnostics.txt'
+          function Note([string]$line) { $line | Out-File -FilePath $log -Append -Encoding utf8; Write-Host $line }
+          $p = $null
+          try {
+            Note "source: $((git rev-parse HEAD).Trim())"
+            Note "runner current session: $([Diagnostics.Process]::GetCurrentProcess().SessionId); interactive=$([Environment]::UserInteractive)"
+            $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+            $principal = [Security.Principal.WindowsPrincipal]::new($id)
+            if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Runner is not already administrative; no elevation attempted.' }
+            $env:WINRUST_TEST_ROOT = Join-Path $env:RUNNER_TEMP 'winrust-3714-qa'
+            $langdir = Join-Path $env:WINRUST_TEST_ROOT 'WinRust'
+            New-Item -ItemType Directory -Force $langdir | Out-Null
+            [IO.File]::WriteAllText((Join-Path $langdir 'lang.txt'), 'pl', (New-Object System.Text.UTF8Encoding($false)))
+            Add-Type -AssemblyName System.Drawing
+            Add-Type @'
           using System;
           using System.Runtime.InteropServices;
+          using System.Text;
           public static class QAWindow {
               [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
               [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X, Y; }
-              [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h, out RECT r);
-              [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr h, ref POINT p);
-              [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr dc, uint flags);
-              [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
-              [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
-              [DllImport("user32.dll")] public static extern bool SetCursorPos(int x,int y);
+              delegate bool EnumFunc(IntPtr h, IntPtr param);
+              [DllImport("user32.dll", SetLastError=true)] static extern bool EnumWindows(EnumFunc cb, IntPtr param);
+              [DllImport("user32.dll", SetLastError=true)] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+              [DllImport("user32.dll", CharSet=CharSet.Unicode, SetLastError=true)] static extern int GetClassName(IntPtr h, StringBuilder cls, int max);
+              [DllImport("user32.dll", SetLastError=true)] public static extern int GetClientRect(IntPtr h, out RECT r);
+              [DllImport("user32.dll", SetLastError=true)] public static extern int IsWindow(IntPtr h);
+              [DllImport("user32.dll")] static extern int IsWindowVisible(IntPtr h);
+              [DllImport("user32.dll", SetLastError=true)] public static extern int ClientToScreen(IntPtr h, ref POINT p);
+              [DllImport("user32.dll", SetLastError=true)] public static extern int PrintWindow(IntPtr h, IntPtr dc, uint flags);
+              [DllImport("user32.dll")] public static extern int SetProcessDPIAware();
+              [DllImport("user32.dll")] public static extern int SetForegroundWindow(IntPtr h);
+              [DllImport("user32.dll", SetLastError=true)] public static extern int SetCursorPos(int x,int y);
               [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
-              [DllImport("user32.dll")] public static extern bool UpdateWindow(IntPtr h);
-              [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr h, uint msg, UIntPtr wp, IntPtr lp);
+              [DllImport("user32.dll")] public static extern int UpdateWindow(IntPtr h);
+              [DllImport("user32.dll", SetLastError=true)] public static extern IntPtr SendMessageTimeout(IntPtr h, uint msg, UIntPtr wp, IntPtr lp, uint flags, uint timeout, out UIntPtr result);
+              [DllImport("user32.dll", SetLastError=true)] public static extern IntPtr GetDC(IntPtr hwnd);
+              [DllImport("user32.dll")] public static extern int ReleaseDC(IntPtr hwnd, IntPtr dc);
+              [DllImport("gdi32.dll", SetLastError=true)] public static extern int BitBlt(IntPtr dst, int x, int y, int w, int h, IntPtr src, int sx, int sy, uint rop);
+              public static IntPtr Find(uint target) {
+                  IntPtr hit=IntPtr.Zero;
+                  EnumWindows(delegate(IntPtr h, IntPtr p) {
+                      uint pid; GetWindowThreadProcessId(h,out pid);
+                      if (pid!=target || IsWindowVisible(h)==0) return true;
+                      var cls=new StringBuilder(256); GetClassName(h,cls,cls.Capacity);
+                      if (cls.ToString()!="WinRust") return true;
+                      hit=h; return false;
+                  }, IntPtr.Zero);
+                  return hit;
+              }
+              public static int LastError() { return Marshal.GetLastWin32Error(); }
           }
           '@
-          [void][QAWindow]::SetProcessDPIAware()
-          $p = Start-Process -FilePath (Join-Path $pwd 'target\debug\plugin-launcher.exe') -PassThru
-          try {
-            for ($i=0; $i -lt 120 -and -not $p.MainWindowHandle -and -not $p.HasExited; $i++) { Start-Sleep -Milliseconds 250; $p.Refresh() }
-            if ($p.HasExited -or -not $p.MainWindowHandle) { throw 'No authentic installer window in current runner session' }
-            $h = $p.MainWindowHandle
-            Start-Sleep -Milliseconds 1000
-            $r = New-Object QAWindow+RECT
-            if (-not [QAWindow]::GetClientRect($h,[ref]$r)) { throw 'Cannot get client rectangle' }
-            $w=$r.R-$r.L; $height=$r.B-$r.T
-            if ($w -lt 450 -or $height -lt 300) { throw 'Invalid client size' }
+            [void][QAWindow]::SetProcessDPIAware()
+            $exe = Join-Path $pwd 'target\debug\plugin-launcher.exe'
+            Note "installer SHA256: $((Get-FileHash $exe -Algorithm SHA256).Hash)"
+            $p = Start-Process -FilePath $exe -PassThru
+            Note "installer PID=$($p.Id); process session=$($p.SessionId)"
+            $h = [IntPtr]::Zero
+            $rect = New-Object QAWindow+RECT
+            for ($i=0; $i -lt 120; $i++) {
+              $p.Refresh()
+              if ($p.HasExited) { throw "Installer exited before capture; exit code $($p.ExitCode)" }
+              $candidate = [QAWindow]::Find([uint32]$p.Id)
+              if ($candidate -ne [IntPtr]::Zero -and [QAWindow]::IsWindow($candidate) -ne 0) {
+                $ok = [QAWindow]::GetClientRect($candidate, [ref]$rect)
+                if ($ok -ne 0 -and $rect.R-$rect.L -ge 450 -and $rect.B-$rect.T -ge 300) { $h = $candidate; break }
+                if ($i % 10 -eq 0) { Note "Find matched class and process but rect failed: hwnd=$candidate error=$([QAWindow]::LastError())" }
+              } elseif ($i % 10 -eq 0) { Note "waiting for WinRust class: poll=$i; MainWindowHandle=$($p.MainWindowHandle)" }
+              Start-Sleep -Milliseconds 250
+            }
+            if ($h -eq [IntPtr]::Zero) { throw 'No live WinRust window with valid client rectangle in current desktop; stopping safely' }
+            $w=$rect.R-$rect.L; $height=$rect.B-$rect.T
+            Note "verified matching process window: hwnd=$h client=${w}x${height}"
             [void][QAWindow]::SetForegroundWindow($h)
-            $point=New-Object QAWindow+POINT
-            $point.X=[int]($w*0.5); $point.Y=[int](570.0*$w/980.0)
-            if ($point.Y -ge $height -or -not [QAWindow]::ClientToScreen($h,[ref]$point)) { throw 'Topbar hover coordinate unavailable' }
-            if (-not [QAWindow]::SetCursorPos($point.X,$point.Y)) { throw 'Runner does not allow pointer positioning in this session' }
-            Start-Sleep -Milliseconds 300
-            $lp = ([int]($w*0.5) -band 65535) -bor (([int](570.0*$w/980.0)) -shl 16)
-            [void][QAWindow]::SendMessage($h,0x0200,[UIntPtr]::Zero,[IntPtr]$lp)
+            $point = New-Object QAWindow+POINT
+            $px=[int]($w*0.5); $py=[int](570.0*$w/980.0)
+            $point.X=$px; $point.Y=$py
+            if ($point.Y -ge $height -or [QAWindow]::ClientToScreen($h,[ref]$point) -eq 0) { throw "ClientToScreen failed: $([QAWindow]::LastError())" }
+            if ([QAWindow]::SetCursorPos($point.X,$point.Y) -eq 0) { throw "Runner pointer positioning denied: $([QAWindow]::LastError())" }
+            Start-Sleep -Milliseconds 350
+            $lp = ($px -band 65535) -bor ($py -shl 16)
+            $result=[UIntPtr]::Zero
+            if ([QAWindow]::SendMessageTimeout($h,0x0200,[UIntPtr]::Zero,[IntPtr]$lp,2,2000,[ref]$result) -eq [IntPtr]::Zero) { throw "Hover message failed: $([QAWindow]::LastError())" }
             [void][QAWindow]::UpdateWindow($h)
-            Start-Sleep -Milliseconds 100
-            $bmp = New-Object System.Drawing.Bitmap $w,$height
-            $g = [System.Drawing.Graphics]::FromImage($bmp)
-            $dc = $g.GetHdc()
-            try { $ok=[QAWindow]::PrintWindow($h,$dc,3) } finally { $g.ReleaseHdc($dc) }
-            $g.Dispose()
-            if (-not $ok) { $bmp.Dispose(); throw 'PrintWindow failed; not capturing arbitrary desktop content' }
-            $colors=@{}
-            for ($y=0; $y -lt $height; $y+=5) { for($x=0; $x -lt $w; $x+=5) { $colors[$bmp.GetPixel($x,$y).ToArgb()]=1 } }
-            if ($colors.Count -lt 30) { $bmp.Dispose(); throw 'Captured window is blank or uniform; screenshot not usable' }
-            New-Item -ItemType Directory -Force qa-artifact | Out-Null
+            Start-Sleep -Milliseconds 150
+            if ([QAWindow]::IsWindow($h) -eq 0) { throw 'Installer window closed before capture' }
+            function CaptureWindow([int]$mode) {
+              $bmp = New-Object System.Drawing.Bitmap $w,$height
+              $g = [System.Drawing.Graphics]::FromImage($bmp)
+              $dc = $g.GetHdc()
+              try {
+                if ($mode -eq 0) {
+                  $ok = [QAWindow]::PrintWindow($h,$dc,3)
+                } else {
+                  if ([QAWindow]::GetForegroundWindow() -ne $h) { throw 'Installer is not foreground; no fallback capture' }
+                  $src = [QAWindow]::GetDC($h)
+                  if ($src -eq [IntPtr]::Zero) { throw 'Window DC unavailable' }
+                  try { $ok = [QAWindow]::BitBlt($dc,0,0,$w,$height,$src,0,0,0x00CC0020) } finally { [void][QAWindow]::ReleaseDC($h,$src) }
+                }
+              } finally { $g.ReleaseHdc($dc); $g.Dispose() }
+              $colors=@{}
+              for ($y=0; $y -lt $height; $y+=5) { for($x=0; $x -lt $w; $x+=5) { $colors[$bmp.GetPixel($x,$y).ToArgb()]=1 } }
+              Note "capture mode=$mode API result=$ok sampled colors=$($colors.Count)"
+              if ($ok -eq 0 -or $colors.Count -lt 30) { $bmp.Dispose(); return $null }
+              # Emit only bitmap, not Note output from pipeline (Note uses host + file below).
+              return $bmp
+            }
+            $bmp = CaptureWindow 0
+            if ($null -eq $bmp) { $bmp = CaptureWindow 1 }
+            if ($null -eq $bmp) { throw 'Both verified-window capture methods failed or blank; no screenshot produced' }
             $out=Join-Path $pwd 'qa-artifact\polish-topbar-hover.png'
             $bmp.Save($out,[Drawing.Imaging.ImageFormat]::Png)
             $bmp.Dispose()
-            "Window-only PrintWindow screenshot: ${w}x${height}, sampled colors $($colors.Count). Actual visual requires review."
-            Get-FileHash $out -Algorithm SHA256 | Format-List
+            Note "screenshot SHA256: $((Get-FileHash $out -Algorithm SHA256).Hash); visual review required"
+          } catch {
+            Note "CAPTURE FAILED: $($_.Exception.Message)"
+            throw
           } finally {
-            if (-not $p.HasExited) { Stop-Process -Id $p.Id }
+            if ($null -ne $p) {
+              $p.Refresh()
+              if ($p.HasExited) { Note "installer exited: $($p.ExitCode)" }
+              else { Stop-Process -Id $p.Id }
+            }
           }
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
-          name: polish-topbar-hover-fc24283
-          path: qa-artifact/polish-topbar-hover.png
+          name: polish-topbar-hover-fc24283-retry
+          path: qa-artifact/
           if-no-files-found: error
           retention-days: 7
