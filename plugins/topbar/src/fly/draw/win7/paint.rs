@@ -12,11 +12,16 @@ pub(crate) unsafe fn paint_start_win7(dc: HDC, _k: Kind, w: i32, h: i32, f_txt: 
     // window region clips the screen-side corners.
     let (pw, ph) = (sc(w), sc(h));
     let t = sc(1).max(1);
-    fill(dc, RECT { left: 0, top: 0, right: pw, bottom: ph }, p.bg, 0);
-    let lift = mix(p.bg, p.text, 0.05);
-    let gh = sc(140).min(ph).max(1);
-    for y in 0..gh {
-        fill(dc, RECT { left: 0, top: y, right: pw, bottom: y + 1 }, mix(lift, p.bg, y as f32 / gh as f32), 0);
+    if i18n::style::atmos::current().is_some() {
+        // The two-column layout can be enabled independently of the Windows 7 style.
+        i18n::style::atmos::fill(dc, 0, 0, pw, ph, p.bg);
+    } else {
+        fill(dc, RECT { left: 0, top: 0, right: pw, bottom: ph }, p.bg, 0);
+        let lift = mix(p.bg, p.text, 0.05);
+        let gh = sc(140).min(ph).max(1);
+        for y in 0..gh {
+            fill(dc, RECT { left: 0, top: y, right: pw, bottom: y + 1 }, mix(lift, p.bg, y as f32 / gh as f32), 0);
+        }
     }
     // a quiet border all round, a little lighter than the surface so the edge reads on dark desktops
     let line = mix(p.bg, p.text, 0.12);
@@ -26,10 +31,11 @@ pub(crate) unsafe fn paint_start_win7(dc: HDC, _k: Kind, w: i32, h: i32, f_txt: 
     fill(dc, RECT { left: pw - t, top: 0, right: pw, bottom: ph }, line, 0);
 
     let sy = SCROLL_Y.get();
-    // Get filtered list BEFORE locking to avoid reentrant lock deadlock
+    // Get filtered list and warm UWP pin names BEFORE locking APPS to avoid reentrant lock deadlock
     let f = crate::fly::filtered();
-    let apps = lock_apps();
     let pin_items = lock_pins().items.clone();
+    warm_pin_names(&pin_items);
+    let apps = lock_apps();
     // Pins show in the list only while nothing is typed: a search lists matches alone.
     let pin_n = visible_pin_count(q_empty).min(pin_items.len());
 
@@ -72,7 +78,7 @@ pub(crate) unsafe fn paint_start_win7(dc: HDC, _k: Kind, w: i32, h: i32, f_txt: 
         SelectObject(dc, f_txt);
         let field = RECT { left: sr.left + sc(52), top: sr.top, right: sr.right - sc(KEYBOARD_W), bottom: sr.bottom };
         if !ime::paint(dc, &q, field) {
-            text(dc, t!("Введите для поиска", "Type to search apps", ja: "アプリを検索", pt: "Digite para pesquisar apps", zh: "输入以搜索应用", cs: "Vyhledejte aplikace", es: "Escribe para buscar aplicaciones", de: "Zum Suchen nach Apps tippen", fr: "Saisissez du texte pour rechercher des applications", tr: "Uygulama aramak için yazın", tw: "輸入以搜尋應用程式", ko: "앱 검색", uk: "Введіть для пошуку програм", ar: "اكتب للبحث في التطبيقات"), field, p.dim, DT_LEFT | DT_VCENTER);
+            text(dc, t!("Введите для поиска", "Type to search apps", ja: "アプリを検索", pt: "Digite para pesquisar apps", zh: "输入以搜索应用", cs: "Vyhledejte aplikace", es: "Escribe para buscar aplicaciones", de: "Zum Suchen nach Apps tippen", fr: "Saisissez du texte pour rechercher des applications", tr: "Uygulama aramak için yazın", tw: "輸入以搜尋應用程式", ko: "앱 검색", uk: "Введіть для пошуку програм", ar: "اكتب للبحث في التطبيقات", pl: "Pisz, aby wyszukać aplikacje"), field, p.dim, DT_LEFT | DT_VCENTER);
         }
         let kr = keyboard_rect(h);
         glow(dc, 1_009_900, search_hot, sr, field_base, p.hover, sc(8));
@@ -88,7 +94,7 @@ pub(crate) unsafe fn paint_start_win7(dc: HDC, _k: Kind, w: i32, h: i32, f_txt: 
 
     // ---- Bottom right: shut-down split button, or the confirmation's two buttons in its place ----
     if asks_power() {
-        let pv = CONFIRM.get().clamp(0, 5) as u8;
+        let pv = CONFIRM.get() as u8;
         let (cancel, go) = confirm_rects(w, h);
         let rest = mix(p.bg, p.hover, 0.75);
         fill(dc, cancel, rest, sc(8));
@@ -129,7 +135,7 @@ pub(crate) unsafe fn paint_start_win7(dc: HDC, _k: Kind, w: i32, h: i32, f_txt: 
 
     // An open Pinned Group card sits over both columns, as it does over the tile grid in the other styles.
     if q_empty {
-        paint_open_group(dc, w, h, apps.as_slice(), card(), f_small, f_txt, f_title, icon_px(), None);
+        paint_open_group(dc, w, h, apps.as_slice(), card(), f_small, f_txt, f_title, start_icon_sizes().pin, None);
     }
 }
 
@@ -169,7 +175,7 @@ unsafe fn draw_row(dc: HDC, rc: RECT, sel: bool, hot: bool, p: &Pal) {
 /// Draw icon + label for a pinned item row. A group row shows its own name, the first member's icon and a chevron:
 /// a click on it opens the group card.
 unsafe fn draw_pinned_item(dc: HDC, rc: RECT, item: &crate::start_pins::StartItem, apps: &[crate::fly::start::AppEntry], f_txt: HFONT, f_glyph: HFONT) {
-    let px = icon_px();
+    let px = start_icon_sizes().list;
     let icon_of = |path: &str| -> HICON {
         apps.iter().find(|a| a.path_str.eq_ignore_ascii_case(path)).map_or_else(|| cached_icon(&wide(path), px), |a| cached_icon(&a.path, px))
     };
@@ -182,7 +188,7 @@ unsafe fn draw_pinned_item(dc: HDC, rc: RECT, item: &crate::start_pins::StartIte
         }
         crate::start_pins::StartItem::Group { name, apps: members } => {
             draw_row_icon(dc, rc, members.first().map_or(null_mut(), |p| icon_of(p)), px);
-            let title = if name.trim().is_empty() { t!("Группа", "Group", ar: "مجموعة", ja: "グループ", pt: "Grupo", zh: "组", cs: "Skupina", es: "Grupo", de: "Gruppe", fr: "Groupe", tr: "Grup", tw: "群組", ko: "그룹", uk: "Група") } else { name.as_str() };
+            let title = if name.trim().is_empty() { t!("Группа", "Group", ar: "مجموعة", ja: "グループ", pt: "Grupo", zh: "组", cs: "Skupina", es: "Grupo", de: "Gruppe", fr: "Groupe", tr: "Grup", tw: "群組", ko: "그룹", uk: "Група", pl: "Grupa") } else { name.as_str() };
             text(dc, title, label(30), pal().text, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
             SelectObject(dc, f_glyph);
             text(dc, "\u{E76C}", RECT { left: rc.right - sc(30), top: rc.top, right: rc.right - sc(10), bottom: rc.bottom }, pal().dim, DT_CENTER | DT_VCENTER);
@@ -204,7 +210,7 @@ unsafe fn draw_row_icon(dc: HDC, rc: RECT, ic: HICON, px: i32) {
 
 /// Draw an app row: icon + name.
 unsafe fn draw_app_row(dc: HDC, rc: RECT, app: &crate::fly::start::AppEntry) {
-    let px = icon_px();
+    let px = start_icon_sizes().list;
     draw_row_icon(dc, rc, cached_icon(&app.path, px), px);
     text(dc, &app.name, RECT { left: rc.left + sc(52), top: rc.top, right: rc.right - sc(12), bottom: rc.bottom }, pal().text, DT_LEFT | DT_VCENTER);
 }
@@ -228,7 +234,7 @@ unsafe fn draw_footer(dc: HDC, w: i32, h: i32, f_small: HFONT, over: Option<Act>
         crate::power_verb(power).to_string()
     } else if let Some(Act::PowerGo(power)) = over {
         crate::power_verb(power).to_string()
-    } else if let pv @ 0..=5 = CONFIRM.get() {
+    } else if let pv @ 0..=6 = CONFIRM.get() {
         crate::power_question(pv as u8).to_string()
     } else {
         let note = NOTE.with_borrow(|n| n.clone());
@@ -237,7 +243,7 @@ unsafe fn draw_footer(dc: HDC, w: i32, h: i32, f_small: HFONT, over: Option<Act>
         } else {
             let user = std::env::var("USERNAME").unwrap_or_default();
             if user.is_empty() {
-                t!("Войдите как", "Log on as", ar: "تسجيل الدخول باسم", ja: "ユーザーとしてログオン", pt: "Logar como", zh: "以此用户身份登录", cs: "Přihlásit se jako", es: "Iniciar sesión como", de: "Anmelden als", fr: "Ouvrir une session en tant que", tr: "Oturum aç", tw: "以此使用者身分登入", ko: "다음으로 로그인", uk: "Увійдіть як").to_string()
+                t!("Войдите как", "Log on as", ar: "تسجيل الدخول باسم", ja: "ユーザーとしてログオン", pt: "Logar como", zh: "以此用户身份登录", cs: "Přihlásit se jako", es: "Iniciar sesión como", de: "Anmelden als", fr: "Ouvrir une session en tant que", tr: "Oturum aç", tw: "以此使用者身分登入", ko: "다음으로 로그인", uk: "Увійдіть як", pl: "Zaloguj jako").to_string()
             } else {
                 user
             }

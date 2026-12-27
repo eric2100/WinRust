@@ -64,7 +64,13 @@ fn windows_recent(all: Vec<usize>) -> (Vec<usize>, Seg) {
     if WINDOWS_RECENT.with_borrow(Vec::is_empty) {
         return (all, Seg { at: 0, n: 0, new: 0 });
     }
-    let pinned_key = |p: &str| std::path::Path::new(p).file_stem().unwrap_or_default().to_string_lossy().to_lowercase();
+    let pinned_key = |p: &str| {
+        if let Some(name) = crate::fly::resolve_uwp_pin_name(p) {
+            name.to_lowercase()
+        } else {
+            std::path::Path::new(p).file_stem().unwrap_or_default().to_string_lossy().to_lowercase()
+        }
+    };
     let pins = if crate::opt(crate::Opt::NoStartPins) == 0 {
         lock_pins().all_paths().into_iter().map(|p| (p.to_lowercase(), pinned_key(p))).collect::<Vec<_>>()
     } else {
@@ -108,7 +114,7 @@ fn filtered_all() -> (Vec<usize>, Seg) {
     let cfg = i18n::style::glass_cfg();
     let start_mac = crate::start_mac();
     let recent = if start_mac { cfg.recent as usize } else { 0 };
-    let key = (QUERY_GEN.get(), APPS_GEN.load(Acquire), PINNED_GEN.get(), OPEN_GROUP_GEN.get(), crate::RECENT_GEN.load(Relaxed) << 9 | (recent as u64) << 2 | (start_mac as u64) << 1 | cfg.favorites as u64);
+    let key = (QUERY_GEN.get(), APPS_GEN.load(Acquire), PINNED_GEN.get(), OPEN_GROUP_GEN.get(), crate::RECENT_GEN.load(Relaxed) << 9 | (recent as u64) << 2 | (start_mac as u64) << 1 | cfg.favorites as u64, crate::start_prefs::generation());
     if let Some(cached) = FILTER_CACHE.with_borrow(|c| c.as_ref().filter(|(k, ..)| *k == key).map(|(_, v, seg)| (v.clone(), *seg))) {
         return cached;
     }
@@ -225,4 +231,3 @@ pub(in crate::fly) fn enter_choice(pointer_inside: bool, hover: Option<EnterHove
     }
     EnterTarget::Row(selected)
 }
-

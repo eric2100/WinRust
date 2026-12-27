@@ -3,7 +3,7 @@
 use super::*;
 
 /// The rows that can be on screen now, by number.
-unsafe fn in_view(list: HWND) -> std::ops::Range<isize> {
+pub(super) unsafe fn in_view(list: HWND) -> std::ops::Range<isize> {
     let n = SendMessageW(list, LVM_GETITEMCOUNT, 0, 0);
     let top = SendMessageW(list, LVM_GETTOPINDEX, 0, 0).max(0);
     let per_page = SendMessageW(list, LVM_GETCOUNTPERPAGE, 0, 0).max(16);
@@ -11,7 +11,7 @@ unsafe fn in_view(list: HWND) -> std::ops::Range<isize> {
 }
 
 /// The square of item `i`'s picture in the icon views, while a part of it shows. The grouped view puts transparent rows above it.
-unsafe fn picture(list: HWND, i: usize, cr: RECT) -> Option<RECT> {
+pub(super) unsafe fn picture(list: HWND, i: usize, cr: RECT) -> Option<RECT> {
     let mut r = RECT { left: LVIR_ICON as i32, ..std::mem::zeroed() };
     if SendMessageW(list, LVM_GETITEMRECT, i, &mut r as *mut _ as isize) == 0 { return None; }
     if r.bottom <= 0 || r.right <= 0 || r.top >= cr.bottom || r.left >= cr.right { return None; }
@@ -79,7 +79,7 @@ pub(crate) mod checks {
         }
     }
 
-    pub(crate) fn label() -> &'static str { t!("Флажки элементов", "Item check boxes", ja: "項目チェック ボックス", pt: "Caixas de seleção de item", zh: "项目复选框", es: "Casillas de elemento", de: "Elementkontrollkästchen", fr: "Cases à cocher des éléments", tr: "Öğe onay kutuları", tw: "項目核取方塊", ko: "항목 확인란", uk: "Прапорці елементів", ar: "مربعات اختيار العناصر") }
+    pub(crate) fn label() -> &'static str { t!("Флажки элементов", "Item check boxes", ja: "項目チェック ボックス", pt: "Caixas de seleção de item", zh: "项目复选框", es: "Casillas de elemento", de: "Elementkontrollkästchen", fr: "Cases à cocher des éléments", tr: "Öğe onay kutuları", tw: "項目核取方塊", ko: "항목 확인란", uk: "Прапорці елементів", ar: "مربعات اختيار العناصر", pl: "Pola wyboru elementów") }
 
     const PX: i32 = 16;
 
@@ -98,7 +98,7 @@ pub(crate) mod checks {
         if custom_rows(list) {
             let mut r = RECT { left: LVIR_BOUNDS as i32, ..std::mem::zeroed() };
             if SendMessageW(list, LVM_GETITEMRECT, i, &mut r as *mut _ as isize) == 0 { return None; }
-            return Some(row_box(r.left, card_rect(r, cr)));
+            return Some(row_box(r.left, card_rect(r, fitted::rows_right(list, cr.right))));
         }
         let r = picture(list, i, cr)?;
         let (x, y) = (r.left + sc(GRID_CARD_X), r.top + sc(GRID_CARD_TOP)); // on the card: a press beside it goes to the window

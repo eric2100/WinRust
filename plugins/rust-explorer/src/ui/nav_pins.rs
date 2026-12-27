@@ -18,7 +18,7 @@ pub(crate) fn clamp_nav_w(dip: i32, cw: i32, scale: f32) -> i32 {
 }
 
 #[derive(PartialEq)]
-pub(crate) struct NavItem { pub(crate) title: String, pub(crate) path: PathBuf, pub(crate) glyph: &'static str, pub(crate) cap: Option<(u64, u64)> } // empty path = section heading; cap = (free, total) bytes of a drive
+pub(crate) struct NavItem { pub(crate) title: String, pub(crate) path: PathBuf, pub(crate) glyph: &'static str, pub(crate) cap: Option<(u64, u64)>, pub(crate) sec: Option<Section> } // empty path = section heading (`sec` says which); cap = (free, total) bytes of a drive
 
 pub(crate) const NAV_DRIVE: i32 = 52; // a drive row also shows how full it is
 
@@ -90,6 +90,21 @@ pub(crate) fn is_pin(i: usize) -> bool {
     (FIRST_PIN..FIRST_PIN + PIN_COUNT.get()).contains(&i)
 }
 
+/// The contiguous range of visible "Favorites" rows in `NAV`, if any.
+pub(crate) fn fav_range() -> Option<std::ops::Range<usize>> {
+    NAV.with_borrow(|n| {
+        let start = n.iter().position(|it| it.glyph == FAVORITE_GLYPH)?;
+        let count = n[start..].iter().take_while(|it| it.glyph == FAVORITE_GLYPH).count();
+        Some(start..start + count)
+    })
+}
+
+/// The reorderable section (Quick access pins or Favorites) that row `i` belongs to when it has at least two items.
+pub(crate) fn drag_range(i: usize) -> Option<std::ops::Range<usize>> {
+    if is_pin(i) && PIN_COUNT.get() > 1 { return Some(FIRST_PIN..FIRST_PIN + PIN_COUNT.get()); }
+    fav_range().filter(|r| r.len() > 1 && r.contains(&i))
+}
+
 /// The rows were read again (another window changed the pins, a drive came or went): a drag's row index means nothing now.
 pub(crate) fn cancel_nav_drag() {
     if NAVDRAG.take().is_some() {
@@ -98,21 +113,40 @@ pub(crate) fn cancel_nav_drag() {
     }
 }
 
-/// `x` (client) is over the pane: a pin let go elsewhere goes back where it was.
-pub(crate) unsafe fn in_pane(h: HWND, x: i32) -> bool {
-    let mut cr: RECT = std::mem::zeroed();
-    GetClientRect(h, &mut cr);
-    x >= 0 && x < cr.right
+/// Finishes a press or drag of a pin or favorite in the left pane: opens it on click, or reorders it into the chosen gap.
+pub(crate) unsafe fn finish_nav_drag(h: HWND, x: i32, y: i32, i: usize, moving: bool) {
+    let gap = NAVGAP.take().filter(|_| in_pane(h, x, y));
+    ReleaseCapture();
+    InvalidateRect(h, ptr::null(), 0);
+    if !moving {
+        // a click: the pin or favorite opens, as other rows do on the press
+        if nav_hit(y) == Some(i) { PostMessageW(GetParent(h), crate::wm::WM_UI, 20, i as isize); }
+    } else if let (Some(gap), Some(sec), Some(path)) = (gap, drag_range(i), nav_path(i)) {
+        let (from, to) = (i - sec.start, pins::drop_place(i - sec.start, gap));
+        if to != from {
+            if is_pin(i) { crate::move_pin(GetParent(h), &path, to); }
+            else { labels::move_item(GetParent(h), &path, to); }
+        }
+    }
 }
 
-/// The gap between the pins nearest to height `y`: 0 above the first pin, PIN_COUNT below the last.
-pub(crate) fn pin_gap(y: i32) -> usize {
+/// Ignore pin or favorite reordering over a docked drive. The covered rows are not drop targets.
+pub(crate) unsafe fn in_pane(h: HWND, x: i32, y: i32) -> bool {
+    let mut cr: RECT = std::mem::zeroed();
+    GetClientRect(h, &mut cr);
+    x >= 0 && x < cr.right && NAV.with_borrow(|rows| {
+        docked_drives(rows, cr.bottom, NAVSCROLL.get()).is_none_or(|(_, top)| y < top)
+    })
+}
+
+/// The gap inside `range` nearest to height `y`: 0 above its first row, `range.len()` below its last.
+pub(crate) fn drag_gap(y: i32, range: std::ops::Range<usize>) -> usize {
     let mut top = sc(8) - NAVSCROLL.get();
     NAV.with_borrow(|n| {
         let mut gap = 0;
-        for (i, it) in n.iter().enumerate().take(FIRST_PIN + PIN_COUNT.get()) {
+        for (i, it) in n.iter().enumerate().take(range.end) {
             let hgt = nav_h(it);
-            if is_pin(i) && y >= top + hgt / 2 { gap += 1; }
+            if range.contains(&i) && y >= top + hgt / 2 { gap += 1; }
             top += hgt;
         }
         gap
@@ -123,13 +157,11 @@ pub(crate) fn pin_rows() -> Vec<NavItem> {
     KNOWN_FOLDERS.with(|cell| {
         let folders = cell.get_or_init(pins::known_folders);
         pins::load(folders).into_iter().map(|path| {
-            let known = folders.iter().find(|f| pins::same_path(&f.path, &path));
-            let (title, glyph) = match known {
-                Some(f) => (f.label.into(), f.glyph),
-                None => (path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned(),
-                    if path.to_string_lossy().starts_with(r"\\") { "\u{E8CE}" } else { "\u{E718}" }),
+            let glyph = match folders.iter().find(|f| pins::same_path(&f.path, &path)) {
+                Some(f) => f.glyph,
+                None => if path.to_string_lossy().starts_with(r"\\") { "\u{E8CE}" } else { "\u{E718}" },
             };
-            NavItem { title, path, glyph, cap: None }
+            NavItem { title: pins::title(&path, folders), path, glyph, cap: None, sec: None }
         }).collect()
     })
 }
@@ -181,6 +213,7 @@ pub fn nav_refresh_pins() {
         if !tabs.is_null() { unsafe { InvalidateRect(tabs, ptr::null(), 0); } }
         return;
     }
+    if section_folded(Section::Quick) { return; } // the Quick access rows are hidden: nothing in them shows, hides or moves
     // another window hid or showed the OneDrive row: rebuild the pane (only the fixed row counts, not a pin of that folder);
     // so does Windows' switch for recent items
     let (shown, files) = NAV.with_borrow(|nav| (nav.iter().any(|x| x.glyph == ONEDRIVE_GLYPH), nav.iter().any(|x| x.path.as_os_str() == RECENT)));
@@ -214,7 +247,12 @@ pub fn nav_window() -> isize { NAVWND.get() }
 pub fn nav_at(y: i32) -> Option<(usize, PathBuf)> { nav_hit(y).and_then(|i| nav_path(i).map(|p| (i, p))) }
 
 /// A folder dropped on an empty part of the pane (the Quick access heading, the space around the items) is pinned there.
-pub fn nav_pin_zone(y: i32) -> bool { y >= 0 && nav_hit(y).is_none() }
+pub fn nav_pin_zone(y: i32) -> bool {
+    y >= 0 && match nav_row_at(y) {
+        None => true,
+        Some(i) => NAV.with_borrow(|n| n.get(i).is_some_and(|it| it.sec == Some(Section::Quick))),
+    }
+}
 
 /// Lights the Quick access heading while a folder is dragged over the pane.
 pub fn nav_pin_hot(on: bool) {

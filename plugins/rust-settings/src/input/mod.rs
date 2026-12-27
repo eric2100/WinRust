@@ -18,7 +18,7 @@ pub(super) fn row_at_scrolled(a: &App, cw: i32, x: i32, y: i32) -> Option<usize>
         return None;
     }
     let rows = &a.pages.get(a.page)?.rows;
-    row_at(y + p(a.scroll), p(ROWS_TOP), p(ROW_H), rows.len())
+    row_at(rows, y, p(ROWS_TOP), p(a.scroll), &p)
 }
 
 pub(super) fn click(x: i32, y: i32, cw: i32, ch: i32) -> Option<Act> {
@@ -53,11 +53,11 @@ pub(super) fn click(x: i32, y: i32, cw: i32, ch: i32) -> Option<Act> {
         };
         match row {
             Row::Cycle(_, _, op) if listed(*op) => {
-                let ((left, right), top) = (col(cw, a.dpi), p(ROWS_TOP + ROW_H * idx as i32) - p(a.scroll));
-                Some(Act::Pick(*op, idx, RECT { left, top, right: right - p(12), bottom: top + p(ROW_H) - p(8) }))
+                let ((left, right), top) = (col(cw, a.dpi), p(ROWS_TOP + row_top(rows, idx)) - p(a.scroll));
+                Some(Act::Pick(*op, idx, RECT { left, top, right: right - p(12), bottom: top + p(row_height(row)) - p(8) }))
             }
             Row::Cycle(_, _, op) => Some(Act::Do(*op)),
-            Row::Slider(_, src) => {
+            Row::Slider(_, src, ..) => {
                 let (l, r) = track(cw, a.dpi);
                 (x >= l - p(12) && x <= r + p(12)).then_some(Act::Slide(*src, x))
             }
@@ -81,7 +81,8 @@ pub(super) fn click(x: i32, y: i32, cw: i32, ch: i32) -> Option<Act> {
                 Some(Act::Flip(key, name, if on { 1 - on_when } else { *on_when }))
             }
             Row::Wifi(n, _) => Some(Act::Wifi(n.clone())),
-            Row::Menu(e) => Some(Act::Menu(e.clsid.clone(), !e.on)),
+            Row::Menu(e) => menu::click(e, x, cw, a.dpi),
+            Row::Detail(d) => menu::click_detail(d),
             Row::Optional(id, ..) => Some(Act::Cmd(Cmd::PickUpdate(id.clone()))),
             Row::Adapter(ad, _) => Some(Act::Adapter(ad.name.clone())),
             Row::Switch(_, _, op) => Some(Act::Do(*op)),
@@ -111,6 +112,11 @@ pub(super) unsafe fn finish_confirm(hwnd: HWND, keep: bool) {
 /// The rows that act on a click (the others open a list, see `choose`).
 pub(super) unsafe fn display_or_mute(_hwnd: HWND, op: Op) {
     match op {
+        Op::MiniButton => mini::toggle_button(),
+        Op::Gallery => look::gallery(None),
+        // Outside Normal the theme picker is unavailable. Lead straight to the matching style.
+        Op::Appearance(look::Appearance::Theme) => look::gallery(Some(true)),
+        Op::Appearance(setting) => setting.apply(None),
         Op::Mute => audio::set_mute(false, !audio::muted(false).unwrap_or(false)),
         Op::MicMute => audio::set_mute(true, !audio::muted(true).unwrap_or(false)),
         Op::Primary => drop(display::make_primary()),
@@ -150,6 +156,7 @@ pub(super) unsafe fn display_or_mute(_hwnd: HWND, op: Op) {
         Op::HotPass => unsafe { open_prompt(_hwnd, Prompt::HotPass) },
         Op::Proxy => unsafe { open_prompt(_hwnd, Prompt::Proxy(false)) },
         Op::Pac => unsafe { open_prompt(_hwnd, Prompt::Proxy(true)) },
+        Op::DnsCustom => unsafe { open_prompt(_hwnd, Prompt::Dns(net::dns::custom_prefill())) },
         Op::NightSchedule => unsafe { open_prompt(_hwnd, Prompt::NightSchedule) },
         Op::WinRustAutoUpdate => {
             if let Some(on) = winrust_autoupdate_on() {
@@ -162,6 +169,18 @@ pub(super) unsafe fn display_or_mute(_hwnd: HWND, op: Op) {
             }
         }
         Op::BarFlag(id) => topbar_opts::toggle_flag(id),
+        Op::Terminal => {
+            use winrust_common::terminal;
+            let done = if terminal::enabled() {
+                terminal::disable()
+            } else {
+                std::env::current_exe().and_then(|exe| terminal::enable(&exe.to_string_lossy()))
+            };
+            if let Err(e) = done {
+                note(e.to_string());
+            }
+        }
+        Op::Aurora if winrust_common::style::atmos::current().is_some() => note(look::colors::original_hint().into()),
         Op::Aurora => {
             if let Err(e) = glass::set_aurora_enabled(!glass::aurora_enabled()) {
                 note(e.to_string());
@@ -169,6 +188,7 @@ pub(super) unsafe fn display_or_mute(_hwnd: HWND, op: Op) {
                 unsafe { frame(_hwnd) };
             }
         }
+        Op::StartList | Op::StartGroups => startmenu_rows::toggle(op, _hwnd),
         _ => {}
     }
 }

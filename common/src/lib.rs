@@ -17,8 +17,10 @@ pub mod bar_displays;
 pub mod barmenu;
 pub mod brightness;
 pub mod bt;
+pub mod calm;
 pub mod crash;
 pub mod desktop;
+pub mod deskicons;
 #[cfg(feature = "dwrite")]
 pub mod dwrite;
 pub mod eco;
@@ -38,10 +40,13 @@ pub mod mft_runs;
 pub mod mods;
 pub mod numbers;
 pub mod frames;
+pub mod hdr;
 pub mod motion;
 pub mod msg;
 pub mod place;
+pub mod window_memory;
 pub mod policy;
+pub mod portal;
 pub mod power;
 pub mod power_mode;
 pub mod proc;
@@ -51,13 +56,17 @@ pub mod radios;
 pub mod reg;
 pub mod content;
 pub mod extract;
+pub mod scrollbar;
 pub mod search;
 pub mod settings;
+pub mod shell_block;
 pub mod shortcuts;
+pub mod startmenu;
 pub mod startup;
 pub mod store;
 pub mod style;
 pub mod tables;
+pub mod terminal;
 pub mod touch;
 pub mod tweaks;
 pub mod usage;
@@ -66,8 +75,9 @@ pub mod svc;
 pub mod vulkan;
 pub mod wallpaper;
 pub mod window_list;
+pub mod wintools;
 
-pub use i18n::{Lang, lang, reload_lang, set_lang};
+pub use i18n::{Lang, lang, oem_to_utf8, reload_lang, set_lang};
 #[cfg(test)]
 use i18n::file;
 
@@ -223,16 +233,17 @@ macro_rules! __lang {
     (es) => { $crate::Lang::Es };
     (uk) => { $crate::Lang::Uk };
     (ar) => { $crate::Lang::Ar };
+    (pl) => { $crate::Lang::Pl };
 }
 
 #[cfg(test)]
 mod tests {
     #[test]
     fn tests_run_in_russian() {
-        assert_eq!(t!("да", "yes", ar: "نعم"), "да");
-        assert_eq!(tf!("{} шт", "{} pcs", ar: "{} قطعة", 3), "3 шт");
-        assert_eq!(t!("да", "yes", ar: "نعم", ja: "はい", pt: "sim", zh: "是", uk: "так"), "да");
-        assert_eq!(tf!("{} шт", "{} pcs", ar: "{} قطعة", ja: "{} 個", pt: "{} un.", zh: "{} 个", uk: "{} шт", 3), "3 шт");
+        assert_eq!(t!("да", "yes", ar: "نعم", pl: "tak"), "да");
+        assert_eq!(tf!("{} шт", "{} pcs", ar: "{} قطعة", pl: "{} szt.", 3), "3 шт");
+        assert_eq!(t!("да", "yes", ar: "نعم", ja: "はい", pt: "sim", zh: "是", uk: "так", pl: "tak"), "да");
+        assert_eq!(tf!("{} шт", "{} pcs", ar: "{} قطعة", ja: "{} 個", pt: "{} un.", zh: "{} 个", uk: "{} шт", pl: "{} szt.", 3), "3 шт");
     }
 
     #[test]
@@ -250,7 +261,9 @@ mod tests {
         assert_eq!(Lang::ZhTw.next(), Lang::Ko);
         assert_eq!(Lang::Ko.next(), Lang::Uk);
         assert_eq!(Lang::Uk.next(), Lang::Ar);
-        assert_eq!(Lang::Ar.next(), Lang::En);
+        assert_eq!(Lang::Ar.next(), Lang::Pl);
+        assert_eq!(Lang::Pl.next(), Lang::En);
+        assert_eq!(Lang::parse("pl-PL"), Lang::Pl);
         assert_eq!(Lang::parse("ar-SA"), Lang::Ar);
         assert_eq!(Lang::parse("ar"), Lang::Ar);
         assert_eq!(Lang::parse("uk-UA"), Lang::Uk);
@@ -423,6 +436,7 @@ mod tests {
         let beside = std::env::current_exe().ok().map(|e| e.with_file_name("rust-shortcuts.exe"));
         assert_eq!(super::shortcuts::tool_exe(), [Some(installed), beside].into_iter().flatten().find(|p| p.is_file()));
         assert_eq!(super::eco::profile_file(), Some(real_pd_path.join(r"WinRust\profile.txt")));
+        assert_eq!(super::shell_block::noop_debugger(), format!(r"{real_win}\System32\systray.exe"));
         let own = real_pf_path.join("rust-settings").join("rust-settings.exe");
         assert_eq!(super::settings::own_exe(), own.is_file().then_some(own.clone()));
         assert_eq!(super::settings::rust_explorer_exe(), real_pf_path.join(r"rust-explorer\rust-explorer.exe"));

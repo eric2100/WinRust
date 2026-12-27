@@ -33,9 +33,13 @@ pub(super) unsafe fn paint(hwnd: HWND) {
     let of = SelectObject(dc, f_txt);
     let p = pal();
     if crate::win7() {
-        crate::paint::aero_layer(dc, cr); // the same aero pane as the main bar's, hairline included
+        crate::paint::win7_layer(dc, cr); // the same Windows 7 pane as the main bar's, hairline included
     } else {
-        fill(dc, cr, p.bg, 0);
+        if i18n::style::atmos::current().is_some() {
+            i18n::style::atmos::fill(dc, 0, 0, cr.right, cr.bottom, p.bg);
+        } else {
+            fill(dc, cr, p.bg, 0);
+        }
         if crate::opt(crate::Opt::FlatBar) == 0 {
             let line = match current_edge() {
                 workarea::Edge::Top => RECT { left: 0, top: cr.bottom - 1, right: cr.right, bottom: cr.bottom },
@@ -47,7 +51,7 @@ pub(super) unsafe fn paint(hwnd: HWND) {
         }
     }
     winrust_common::dwrite::begin_text_frame(dc, cr.right, cr.bottom);
-    let bg = if per_pixel { background(bits, cr.right, cr.bottom) } else { Vec::new() };
+    if per_pixel { BG_SNAP.with(|s| background(bits, cr.right, cr.bottom, &mut s.borrow_mut())); }
 
     if vert() {
         vertical::paint_vert(hwnd, dc, cr, [f_txt, f_small, f_glyph, f_bold]);
@@ -56,13 +60,17 @@ pub(super) unsafe fn paint(hwnd: HWND) {
     }
 
     winrust_common::dwrite::finish_text_frame();
-    present(hwnd, wdc, dc, bits, &bg, cr, alpha, per_pixel, crate::dim::amount(hwnd));
+    if per_pixel {
+        BG_SNAP.with(|s| present(hwnd, wdc, dc, bits, s.borrow().as_slice(), cr, alpha, per_pixel, crate::dim::amount(hwnd)));
+    } else {
+        present(hwnd, wdc, dc, bits, &[], cr, alpha, per_pixel, crate::dim::amount(hwnd));
+    }
     SelectObject(dc, of);
     EndPaint(hwnd, &ps);
 }
 
 unsafe fn paint_horiz(hwnd: HWND, dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
-    let [_, f_small, _, f_bold] = fonts;
+    let [_, f_small, f_glyph, f_bold] = fonts;
 
     let (top, bot) = (bar_btn_inset(), cr.bottom - bar_btn_inset());
     let mid = (top + bot) / 2;
@@ -121,6 +129,9 @@ unsafe fn paint_horiz(hwnd: HWND, dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
             }
         }
     });
+    if let Some((left, len)) = search::span(&list, &slots) {
+        search::paint(dc, RECT { left, top, right: left + len, bottom: bot }, hot == SEARCH, f_glyph);
+    }
 
     if side.tray {
         let cell = |k: usize| {
@@ -139,7 +150,7 @@ unsafe fn paint_horiz(hwnd: HWND, dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
                     fill(dc, cell(k + 1), tray::hover::color(), sc(8));
                 }
                 let bounds = tray_icon_bounds(cr, &side, k, size);
-                icon_contrast::draw(dc, bounds.left, bounds.top, app.icon, size);
+                icon_contrast::draw_tray(dc, bounds.left, bounds.top, app.icon, size);
                 tray_attention(dc, i, bounds.left, bounds.top, size);
             }
         });

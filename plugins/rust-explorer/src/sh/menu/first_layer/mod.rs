@@ -227,7 +227,7 @@ fn available(path: &Path) -> Vec<String> {
             return vec![];
         };
         let _guard = menu::Popup::new(m.0);
-        if cm.QueryContextMenu(m, 0, 1, 0x7fff, CMF_NORMAL).is_err() {
+        if query_shell_menu(&cm, m, CMF_NORMAL).is_err() {
             return vec![];
         }
         strip_system_zip(m);

@@ -6,7 +6,7 @@ pub(super) unsafe fn show_inline(hwnd: HWND, target: &MenuTarget, extra: &[(u32,
         let cm: IContextMenu = target.context_menu(hwnd, desktop)?;
         let menu = CreatePopupMenu()?;
         let mut popup = crate::menu::Popup::new(menu.0);
-        cm.QueryContextMenu(menu, 0, 1, 0x7FFF, target.query_flags(shift)).ok()?;
+        query_shell_menu(&cm, menu, target.query_flags(shift))?;
         strip_system_zip(menu);
         if extra.iter().any(|&(id, _)| id == crate::MENU_PIN) { hide_shell_pins(&cm, menu); }
         insert_extra_items(menu, extra, target.extra_at_bottom());

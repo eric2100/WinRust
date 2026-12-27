@@ -14,12 +14,14 @@ pub(super) unsafe fn paint_rows(mem: HDC, a: &App, t: Theme, view: RECT, scroll:
         let body = a.fonts[0];
         let small = a.fonts[3];
         // a switch at the right end of `inner`: None is drawn disabled
+        let switch_text = |r: RECT| if t.themed { RECT { right: r.right - p(54), ..r } } else { r };
         let switch = |i: usize, inner: RECT, r: RECT, on: Option<bool>| {
             let at = fx::FX.with_borrow_mut(|f| f.knob(i, on == Some(true))); // the knob glides
             glass::with_canvas(mem, |g| glass::switch(g, inner.right, (r.top + r.bottom) / 2, on.map(|_| at), &t, a.dpi, false));
         };
         let (cl, cr) = col(cw, a.dpi);
-        let row_y = |i: usize| p(ROWS_TOP + ROW_H * i as i32) - scroll;
+        let tops = row_tops(&pg.rows);
+        let row_y = |i: usize| p(ROWS_TOP + tops[i]) - scroll;
         let heads: Vec<bool> = pg.rows.iter().map(|r| matches!(r, Row::Header(_))).collect();
         glass::with_canvas(mem, |g| {
             for (from, end) in groups(&heads) {
@@ -33,13 +35,13 @@ pub(super) unsafe fn paint_rows(mem: HDC, a: &App, t: Theme, view: RECT, scroll:
         let mut playing: Option<winrust_common::live_wallpaper::Live> = None;
         let mut preview: Option<(Option<std::path::PathBuf>, Option<std::time::SystemTime>)> = None;
         let found = a.found.as_ref().and_then(|(section, name)| find::place(&pg.rows, section, name));
-        let first_row = ((scroll + view.top - p(ROWS_TOP)) / p(ROW_H).max(1)).max(0) as usize;
+        let first_row = (0..pg.rows.len()).find(|&i| row_y(i) + p(row_height(&pg.rows[i])) > view.top).unwrap_or(pg.rows.len());
         for (i, row) in pg.rows.iter().enumerate().skip(first_row) {
             let y = row_y(i);
             if y > view.bottom {
                 break;
             }
-            let r = RECT { left: cl, top: y, right: cr, bottom: y + p(ROW_H) };
+            let r = RECT { left: cl, top: y, right: cr, bottom: y + p(row_height(row)) };
             let inner = RECT { left: r.left + p(18), right: r.right - p(18), ..r };
             if let Row::Header(s) = row {
                 ink.bold(14.5, s, RECT { top: r.top + p(HEAD_GAP + 4), ..inner }, t.fg, DT_LEFT);
@@ -47,7 +49,7 @@ pub(super) unsafe fn paint_rows(mem: HDC, a: &App, t: Theme, view: RECT, scroll:
             }
             let first = i == 0 || heads[i - 1];
             glass::with_canvas(mem, |g| {
-                if !first && !matches!(row, Row::Styles(_) | Row::Walls(..) | Row::Swatches(_) | Row::Preview(1..) | Row::Arrange(1..) | Row::BarPreview(_, 1..) | Row::BarPosition(1..) | Row::BarMenuItem(_, true, _)) {
+                if !first && !matches!(row, Row::Styles(_) | Row::Walls(..) | Row::Swatches(_) | Row::Preview(1..) | Row::Arrange(1..) | Row::BarPreview(_, 1..) | Row::BarPosition(1..) | Row::BarMenuItem(_, true, _) | Row::Detail(_)) {
                     glass::fill_rounded_on(g, RECT { bottom: r.top + 1, ..inner }, t.fg, 0.09, 0);
                 }
                 if found == Some(i) {
@@ -64,20 +66,22 @@ pub(super) unsafe fn paint_rows(mem: HDC, a: &App, t: Theme, view: RECT, scroll:
             match row {
                 Row::Header(_) | Row::Hint(..) => {}
                 Row::Menu(e) => {
-                    ink.body(14.5, &e.name, RECT { right: inner.right - p(60), ..inner }, t.fg, DT_LEFT);
+                    menu_row(ink, e, r, inner, &t, &p);
                     switch(i, inner, r, Some(e.on));
                 }
+                Row::Detail(d) => paint_detail(ink, mem, a, &t, d, r, inner, &p),
                 Row::Optional(_, title, on) => {
                     ink.body(14.5, title, RECT { right: inner.right - p(60), ..inner }, t.fg, DT_LEFT);
                     switch(i, inner, r, Some(*on));
                 }
                 Row::Toggle { label, key, name, on_when, default } => {
-                    ink.body(14.5, label, inner, t.fg, DT_LEFT);
+                    ink.body(14.5, label, switch_text(inner), t.fg, DT_LEFT);
                     switch(i, inner, r, value_switch(i, || Some(is_on(sys::dword(HKEY_CURRENT_USER, key, name), *on_when, *default))));
                 }
-                Row::Switch(label, value, _) => {
+                Row::Switch(label, value, op) => {
+                    let hint = if t.themed && matches!(op, Op::Aurora) { Some(look::colors::original_hint()) } else { hint };
                     let v = value_switch(i, value);
-                    let lr = if hint.is_some() { RECT { right: inner.right - p(58), ..inner } } else { inner };
+                    let lr = if hint.is_some() { RECT { right: inner.right - p(58), ..inner } } else { switch_text(inner) };
                     row_label(ink, label, hint, r, lr, if v.is_some() { t.fg } else { t.dim }, t.dim, &p);
                     switch(i, inner, r, v);
                 }
@@ -90,7 +94,7 @@ pub(super) unsafe fn paint_rows(mem: HDC, a: &App, t: Theme, view: RECT, scroll:
                 Row::State(label, value, tone) => {
                     let (color, check) = match tone {
                         Tone::Good => (sidebar::good(&t), true),
-                        Tone::Todo => (t.accent, false),
+                        Tone::Todo => (if t.themed { t.warn } else { t.accent }, false),
                         Tone::Off => (t.dim, false),
                     };
                     let lw = text_width(mem, body, label).min((inner.right - inner.left) / 2);
@@ -116,11 +120,13 @@ pub(super) unsafe fn paint_rows(mem: HDC, a: &App, t: Theme, view: RECT, scroll:
                 Row::Cycle(label, value, op) => {
                     let chev = !matches!(op, Op::Nop | Op::Hidden) && (listed(*op) || !matches!(op, Op::Topology));
                     let vr = RECT { right: inner.right - if chev { p(22) } else { 0 }, ..inner };
-                    let open = a.pick.as_ref().is_some_and(|pk| pk.row == i);
+                    let gallery = matches!(op, Op::Gallery);
+                    let open = if gallery { matches!(pg.rows.get(i + 1), Some(Row::Styles(0))) }
+                        else { a.pick.as_ref().is_some_and(|pk| pk.row == i) };
                     let value = value_text(i, || if let Op::AppOut(pid) = op { audio::app_out::text(*pid) } else { value() });
-                    let list = listed(*op);
-                    let fw = if list { (text_width(mem, body, &value) + p(42)).min((inner.right - inner.left) * 3 / 5) } else { 0 };
-                    let lr = if hint.is_some() && list { RECT { right: (inner.right - fw - p(10)).max(inner.left), ..inner } } else { inner };
+                    let list = gallery || listed(*op);
+                    let fw = if list || t.themed { (text_width(mem, body, &value) + p(42)).min((inner.right - inner.left) * 3 / 5) } else { 0 };
+                    let lr = if (hint.is_some() && list) || t.themed { RECT { right: (inner.right - fw - p(10)).max(inner.left), ..inner } } else { inner };
                     row_label(ink, label, hint, r, lr, if matches!(op, Op::Hidden) { t.accent } else { t.fg }, t.dim, &p);
                     if list {
                         let f = RECT { left: inner.right - fw, right: inner.right + p(6), top: r.top + p(10), bottom: r.bottom - p(10) };
@@ -143,12 +149,13 @@ pub(super) unsafe fn paint_rows(mem: HDC, a: &App, t: Theme, view: RECT, scroll:
                     let right = inner.right - p(22) - sw - p(18);
                     row_label(ink, &ad.name, Some(&ad.summary()), r, RECT { left: tl, right, ..inner }, t.fg, t.dim, &p);
                     let sr = RECT { right: inner.right - p(22), ..inner };
-                    ink.body(12.0, &st, sr, t.dim, DT_RIGHT);
+                    let status = if ad.up && ad.internet == Some(true) { t.online.unwrap_or(t.dim) } else { t.dim };
+                    ink.body(12.0, &st, sr, status, DT_RIGHT);
                     let dot = p(7);
                     let (dx, cy) = (sr.right - sw - p(8) - dot, (r.top + r.bottom) / 2);
                     let dc = match (ad.up, ad.internet) {
                         (false, _) => t.off,
-                        (_, Some(true)) => winrust_common::style::GOOD,
+                        (_, Some(true)) => t.online.unwrap_or(t.good),
                         (_, Some(false)) => sidebar::warn(&t),
                         _ => t.accent,
                     };
@@ -156,6 +163,7 @@ pub(super) unsafe fn paint_rows(mem: HDC, a: &App, t: Theme, view: RECT, scroll:
                     ink.icon(13.0, if *open { "\u{E70D}" } else { "\u{E76C}" }, inner, t.dim, DT_RIGHT);
                 }
                 Row::Wifi(nw, note) => {
+                    let connected = t.online.unwrap_or(t.accent);
                     let busy = a.connecting.as_ref().is_some_and(|c| c.0 == nw.ssid);
                     // signal: four rising bars, the lit ones in the text colour (accent when connected)
                     let (bw, gap, bh) = (p(3), p(2), p(14));
@@ -163,47 +171,21 @@ pub(super) unsafe fn paint_rows(mem: HDC, a: &App, t: Theme, view: RECT, scroll:
                     for k in 0..4 {
                         let h = bh * (k + 1) / 4;
                         let lit = (k as u32) < bars(nw.quality);
-                        let c = if !lit { t.off } else if nw.connected { t.accent } else { t.fg };
+                        let c = if !lit { t.off } else if nw.connected { connected } else { t.fg };
                         let x = bx + k * (bw + gap);
                         shape(mem, RECT { left: x, top: by - h, right: x + bw, bottom: by }, c, rd(2));
                     }
                     let tl = inner.left + p(34);
                     ink.body(14.5, &nw.ssid, RECT { left: tl, top: r.top + p(7), right: inner.right - p(52), bottom: r.top + p(29) }, t.fg, DT_LEFT);
-                    let sub = if busy { t!("Подключение…", "Connecting…", ar: "جارٍ الاتصال…", ja: "接続中…", pt: "Conectando…", zh: "正在连接…", es: "Conectando…", de: "Verbindung wird hergestellt …", fr: "Connexion…", tr: "Bağlanıyor…", tw: "正在連線…", uk: "Підключення…").into() } else { note.clone() };
-                    ink.body(12.0, &sub, RECT { left: tl, top: r.top + p(27), right: inner.right - p(52), bottom: r.bottom - p(7) }, if busy || nw.connected { t.accent } else { t.dim }, DT_LEFT);
+                    let sub = if busy { t!("Подключение…", "Connecting…", ar: "جارٍ الاتصال…", ja: "接続中…", pt: "Conectando…", zh: "正在连接…", es: "Conectando…", de: "Verbindung wird hergestellt …", fr: "Connexion…", tr: "Bağlanıyor…", tw: "正在連線…", uk: "Підключення…", pl: "Łączenie…").into() } else { note.clone() };
+                    ink.body(12.0, &sub, RECT { left: tl, top: r.top + p(27), right: inner.right - p(52), bottom: r.bottom - p(7) }, if busy { t.accent } else if nw.connected { connected } else { t.dim }, DT_LEFT);
                     if nw.connected {
-                        ink.icon(13.0, "\u{E73E}", inner, t.accent, DT_RIGHT);
+                        ink.icon(13.0, "\u{E73E}", inner, connected, DT_RIGHT);
                     } else if nw.sec.is_none_or(|s| s.needs_key()) && nw.profile.is_none() {
                         ink.icon(13.0, "\u{E72E}", inner, t.dim, DT_RIGHT);
                     }
                 }
-                Row::Item(label, value, cmd) => {
-                    let mut inner = inner;
-                    if let Cmd::Uninstall(_, src) = cmd {
-                        // the program's icon on the left, as in Windows' list
-                        let sz = p(24);
-                        let ic = program_icon(src, sz);
-                        DrawIconEx(mem, inner.left, (inner.top + inner.bottom - sz) / 2, ic, sz, sz, 0, null_mut(), DI_NORMAL);
-                        inner.left += sz + p(12);
-                    }
-                    let armed = a.armed.as_deref() == Some(label.as_str());
-                    let value = if armed { t!("Нажмите ещё раз", "Click again", ar: "انقر مرة أخرى", ja: "もう一度クリック", pt: "Clique de novo", zh: "再次点击", es: "Haz clic de nuevo", de: "Erneut klicken", fr: "Cliquez à nouveau", tr: "Tekrar tıkla", tw: "再按一下", uk: "Натисніть ще раз").to_string() } else { value.clone() };
-                    let avail = (inner.right - inner.left - p(38)).max(0);
-                    let vw = text_width(mem, body, &value).min(avail / 2);
-                    let lw = text_width(mem, body, label).min((avail - vw).max(avail / 2));
-                    let lr = RECT { right: if hint.is_some() { (inner.right - p(28) - vw).max(inner.left + lw) } else { inner.left + lw }, ..inner };
-                    row_label(ink, label, hint, r, lr, if armed { winrust_common::style::BAD } else { t.fg }, t.dim, &p);
-                    let default = match cmd { Cmd::DefaultApps(_, done) => Some(*done), _ => None };
-                    let color = if armed { winrust_common::style::BAD } else if default == Some(true) { sidebar::good(&t) } else if default == Some(false) || matches!(cmd, Cmd::Vpn(v) if v.on) || value == t!("Подключено", "Connected", ar: "متصل", ja: "接続済み", pt: "Conectado", zh: "已连接", es: "Conectado", de: "Verbunden", fr: "Connecté", tr: "Bağlı", tw: "已連線", uk: "Підключено") { t.accent } else { t.dim };
-                    ink.body(14.5, &value, RECT { left: inner.left + lw + p(16), right: inner.right - p(22), ..inner }, color, DT_RIGHT);
-                    // a finished default shows a check; a row that still needs setup keeps the arrow
-                    let (glyph, icon_ink) = match default {
-                        Some(true) => ("\u{E73E}", color),
-                        Some(false) => ("\u{E76C}", color),
-                        None => ("\u{E76C}", t.dim),
-                    };
-                    ink.icon(13.0, glyph, inner, icon_ink, DT_RIGHT);
-                }
+                Row::Item(label, value, cmd) => paint_item(mem, ink, a, &t, r, inner, hint, label, value, cmd, &p),
                 Row::Preview(k) => {
                     let top = r.top - p(ROW_H * *k as i32);
                     let (h, mid) = (p(ROW_H * 4 - 20), (r.left + r.right) / 2);
@@ -267,17 +249,24 @@ pub(super) unsafe fn paint_rows(mem: HDC, a: &App, t: Theme, view: RECT, scroll:
                         let dragging = a.arr.as_ref().is_some_and(|d| d.idx == j);
                         shape(mem, mr, if j == sel { t.accent } else { t.off }, rd(6));
                         shape(mem, inset(mr, p(2)), if j == sel { mix(t.accent, t.bg, if dragging { 0.0 } else { 0.25 }) } else { mix(t.card, t.fg, 0.1) }, rd(5));
-                        ink.bold(25.0, &(j + 1).to_string(), mr, if j == sel { rgb(255, 255, 255) } else { t.fg }, DT_CENTER);
+                        ink.bold(25.0, &(j + 1).to_string(), mr, if j == sel { t.on_accent } else { t.fg }, DT_CENTER);
                         if m.primary {
-                            shape(mem, RECT { left: x0 + (x1 - x0) / 2 - p(14), top: y1 - p(10), right: x0 + (x1 - x0) / 2 + p(14), bottom: y1 - p(6) }, if j == sel { rgb(255, 255, 255) } else { t.dim }, rd(4));
+                            shape(mem, RECT { left: x0 + (x1 - x0) / 2 - p(14), top: y1 - p(10), right: x0 + (x1 - x0) / 2 + p(14), bottom: y1 - p(6) }, if j == sel { t.on_accent } else { t.dim }, rd(4));
                         }
                     }
                     ink.clip = whole;
                     RestoreDC(mem, sv);
                 }
-                Row::Slider(label, dial) => {
+                Row::Slider(label, dial, icon) => {
                     let (l, rt) = track(cw, a.dpi);
-                    ink.body(14.5, label, RECT { right: l - p(64), ..inner }, t.fg, DT_LEFT);
+                    let mut lab = RECT { right: l - p(64), ..inner };
+                    if icon.is_some() {
+                        // an app's icon on the left, like the Apps and Windows' own volume lists
+                        let sz = p(24);
+                        DrawIconEx(mem, lab.left, (r.top + r.bottom - sz) / 2, program_icon(icon, sz), sz, sz, 0, null_mut(), DI_NORMAL);
+                        lab.left += sz + p(12);
+                    }
+                    ink.body(14.5, label, lab, t.fg, DT_LEFT);
                     let v = match value(i, || Value::Level(dial.level())) {
                         Value::Level(v) => v,
                         _ => None,

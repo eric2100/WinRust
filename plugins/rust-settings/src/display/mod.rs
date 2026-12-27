@@ -74,7 +74,7 @@ pub fn monitor_info() -> Option<(usize, usize, String, bool)> {
     let (name, primary) = selected()?;
     let label = selected_path().and_then(|p| friendly_name(&p)).unwrap_or_default();
     // no EDID name (a laptop's own panel often has none): a plain name instead of "\\.\DISPLAY1"
-    let fallback = || if primary && total == 1 { winrust_common::t!("Встроенный экран", "Built-in display", ar: "الشاشة المدمجة", ja: "内蔵ディスプレイ", pt: "Tela integrada", zh: "内置显示器", es: "Pantalla integrada", de: "Integrierter Bildschirm", fr: "Écran intégré", tr: "Yerleşik ekran", tw: "內建顯示器", uk: "Вбудований екран").to_string() } else { winrust_common::tf!("Дисплей {}", "Display {}", ar: "الشاشة {}", ja: "ディスプレイ {}", pt: "Tela {}", zh: "显示器 {}", es: "Pantalla {}", de: "Bildschirm {}", fr: "Écran {}", tr: "Ekran {}", tw: "顯示器 {}", uk: "Дисплей {}", name_text(&name).trim_start_matches(r"\\.\DISPLAY")) };
+    let fallback = || if primary && total == 1 { winrust_common::t!("Встроенный экран", "Built-in display", ar: "الشاشة المدمجة", ja: "内蔵ディスプレイ", pt: "Tela integrada", zh: "内置显示器", es: "Pantalla integrada", de: "Integrierter Bildschirm", fr: "Écran intégré", tr: "Yerleşik ekran", tw: "內建顯示器", uk: "Вбудований екран", pl: "Wbudowany ekran").to_string() } else { winrust_common::tf!("Дисплей {}", "Display {}", ar: "الشاشة {}", ja: "ディスプレイ {}", pt: "Tela {}", zh: "显示器 {}", es: "Pantalla {}", de: "Bildschirm {}", fr: "Écran {}", tr: "Ekran {}", tw: "顯示器 {}", uk: "Дисплей {}", pl: "Ekran {}", name_text(&name).trim_start_matches(r"\\.\DISPLAY")) };
     Some((SEL.get() % total.max(1) + 1, total, if label.is_empty() { fallback() } else { label }, primary))
 }
 
@@ -277,7 +277,7 @@ pub fn make_primary() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::config::{hdr_state, percent};
+    use super::config::percent;
 
     #[test]
     fn scale_steps_are_relative_to_the_recommended_one() {
@@ -294,14 +294,6 @@ mod tests {
             assert_eq!(Topo::of(t.id()), Some(t));
         }
         assert_eq!(Topo::of(0), None);
-    }
-
-    #[test]
-    fn hdr_needs_support_and_no_force_disable() {
-        assert_eq!(hdr_state(0), None);
-        assert_eq!(hdr_state(1), Some(false));
-        assert_eq!(hdr_state(3), Some(true));
-        assert_eq!(hdr_state(1 | 8), None);
     }
 
     #[test]
