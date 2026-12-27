@@ -1,0 +1,5 @@
+pairs=16 nonempty=9 unavailable=4 mismatches=0
+pairs=16 nonempty=9 unavailable=4 mismatches=0
+pairs=16 nonempty=9 unavailable=4 mismatches=0
+pairs=16 nonempty=9 unavailable=4 mismatches=0
+pairs=16 nonempty=9 unavailable=4 mismatches=0

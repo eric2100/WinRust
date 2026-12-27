@@ -1,0 +1,3 @@
+method,queries,p50_ms,p95_ms,client_cpu_ms_per_query,rs_cpu_ms_per_query,client_median_ws_mib,client_sample_max_ws_mib,rs_median_ws_mib,rs_sample_max_ws_mib
+serial,320,12.3271,29.1549,0.5371,NA,6.414,6.742,NA,NA
+candidate,320,10.4202,26.9175,0.5859,NA,6.412,6.742,NA,NA
