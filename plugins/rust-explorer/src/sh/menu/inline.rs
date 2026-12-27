@@ -21,15 +21,9 @@ pub(super) unsafe fn show_inline(hwnd: HWND, target: &MenuTarget, extra: &[(u32,
             return Ok(if id == 0 { MenuChoice::Dismissed } else { MenuChoice::Custom(id as u32) });
         }
         if id > 0 {
-            if target.intercept_properties() && command_verb(&cm, id).as_deref() == Some("properties") {
-                return Ok(MenuChoice::Custom(crate::MENU_PROPERTIES));
-            }
-            let verb = if undoable { command_verb(&cm, id) } else { None };
-            match verb.as_deref() {
-                Some("delete") => return Ok(MenuChoice::Delete),
-                Some("rename") => return Ok(MenuChoice::Rename),
-                Some("paste") => return Ok(MenuChoice::Paste),
-                _ => {}
+            let verb = command_verb(&cm, id);
+            if let Some(choice) = target.intercept_verb(verb.as_deref(), undoable, winrust_common::settings::explorer_ready()) {
+                return Ok(choice);
             }
             invoke_shell_verb(&cm, hwnd, id, pt, CMIC_MASK_ASYNCOK, target.invoke_dir())?;
             let mutates = undoable && !verb.as_deref().is_some_and(shell_verb_is_read_only);
