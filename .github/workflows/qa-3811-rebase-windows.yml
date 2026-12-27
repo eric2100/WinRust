@@ -1,0 +1,37 @@
+name: WinRust 3811 rebase targeted Windows QA
+on:
+  push:
+    branches:
+      - qa/pr3811-rebase-windows
+permissions:
+  contents: read
+jobs:
+  rust-search:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 90ab63bbaa12bc94e7df333e2055b6d7c697e609
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Validate exact candidate and retained dependency features
+        shell: powershell
+        run: |
+          if ((git rev-parse HEAD).Trim() -ne '90ab63bbaa12bc94e7df333e2055b6d7c697e609') { throw 'Wrong candidate head' }
+          if ((git rev-parse 'HEAD^{tree}').Trim() -ne '32215d839bc2c9221181c178f3c34187c4a805d5') { throw 'Wrong candidate tree' }
+          python -X utf8 -c "import tomllib; d=tomllib.load(open('plugins/rust-search/Cargo.toml','rb'))['dependencies']; assert set(d['windows']['features']) == {'Win32_Foundation','Win32_System_Com','Win32_System_Ole','Win32_System_TaskScheduler','Win32_System_Variant'}; assert set(d['winrust-common']['features']) == {'apps','dwrite'}; print('combined dependency features verified')"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -X utf8 scripts/check-zh-tw.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Build actual rust-search binaries (do not install or launch)
+        working-directory: plugins/rust-search
+        run: cargo build --locked --bins
+      - name: Clippy all rust-search targets
+        working-directory: plugins/rust-search
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Native rust-search unit tests (no ignored system tests)
+        working-directory: plugins/rust-search
+        run: cargo test --locked --all-targets
