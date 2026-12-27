@@ -1,0 +1,115 @@
+name: Search drive integration (3805)
+on:
+  push:
+    branches: [qa/search-drive-3805]
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build and test the standalone search workspace
+        working-directory: plugins/rust-search
+        run: |
+          cargo build --locked
+          if ($LASTEXITCODE) { throw 'build' }
+          cargo test --locked
+          if ($LASTEXITCODE) { throw 'tests' }
+      - name: Check the installed helper on a disposable NTFS volume
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Requires a disposable GitHub-hosted runner' }
+          $base = Join-Path $env:ProgramFiles 'rs-search'
+          $exe = Join-Path $base 'rs.exe'
+          $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+          if ((Test-Path $base) -or (Get-PSDrive T -ErrorAction Ignore) -or (Get-ScheduledTask -TaskName 'rs-search-*' -ErrorAction Ignore)) { throw 'Not a clean VM' }
+          $disk = Join-Path $env:RUNNER_TEMP 'drive-test.vhdx'
+          $copy = Resolve-Path 'plugins\rust-search\target\debug\rs.exe'
+          New-Item -ItemType Directory -Path $base | Out-Null
+          Copy-Item $copy $exe
+          $exclusions = Join-Path $env:APPDATA 'WinRust\search-exclude.txt'
+          if (Test-Path $exclusions) { throw 'Existing user settings' }
+          New-Item -ItemType Directory -Force (Split-Path $exclusions) | Out-Null
+          $batch = Join-Path $env:RUNNER_TEMP 'vhd.txt'
+          @("create vdisk file=""$disk"" maximum=128 type=expandable", "select vdisk file=""$disk""", "attach vdisk", "create partition primary", "format fs=ntfs quick label=SearchCheck", "assign letter=T", "exit") | Set-Content -Encoding ascii $batch
+          diskpart /s $batch
+          if ($LASTEXITCODE -or (Get-Volume -DriveLetter T).FileSystemLabel -ne 'SearchCheck') { throw 'Test volume unavailable' }
+          fsutil usn createjournal m=8388608 a=1048576 T:
+          New-Item -ItemType File 'T:\BudgetSample.xlsb' | Out-Null
+          function Add-Fixture([string] $letter) {
+            $action = New-ScheduledTaskAction -Execute $exe -Argument "-d $letter --serve --allow $sid"
+            $trigger = New-ScheduledTaskTrigger -AtStartup
+            Register-ScheduledTask -TaskName "rs-search-$letter" -Action $action -Trigger $trigger -User SYSTEM -RunLevel Highest | Out-Null
+            Disable-ScheduledTask -TaskName "rs-search-$letter" | Out-Null
+          }
+          function Reject-Request([string]$binary, [string]$drive, [string]$account) {
+            & $binary --add-index $drive $account
+            if ($LASTEXITCODE -eq 0) { throw 'Unexpected success' }
+          }
+          try {
+            Reject-Request $exe T $sid
+            if (Get-ScheduledTask -TaskName rs-search-T -ErrorAction Ignore) { throw 'No owner' }
+            Write-Host 'PASS: no initial task, no access grant'
+            Add-Fixture C
+            $before = Export-ScheduledTask -TaskName rs-search-C
+            Add-Fixture T
+            $disabled = Export-ScheduledTask -TaskName rs-search-T
+            Reject-Request $exe T $sid
+            if ($disabled -ne (Export-ScheduledTask -TaskName rs-search-T)) { throw 'Disabled task changed' }
+            Unregister-ScheduledTask -TaskName rs-search-T -Confirm:$false
+            Set-Content $exclusions 'T:\'
+            Reject-Request $exe T $sid
+            Set-Content $exclusions 'T:\Excluded'
+            Reject-Request $copy T $sid
+            Reject-Request $exe T 'S-1-5-21-1-2-3-1002'
+            Reject-Request $exe 'T:' $sid
+            if (Get-ScheduledTask -TaskName rs-search-T -ErrorAction Ignore) { throw 'Unexpected task' }
+            Write-Host 'PASS: disabled task, whole-drive exclusion, wrong location, owner mismatch and malformed drive'
+            & $exe --add-index T $sid
+            if ($LASTEXITCODE) { throw "Could not add the volume ($LASTEXITCODE)" }
+            $task = Get-ScheduledTask -TaskName rs-search-T
+            if ($task.Actions.Execute -ne $exe -or $task.Actions.Arguments -ne "-d T --serve --allow $sid" -or $task.Triggers.CimClass.CimClassName -ne 'MSFT_TaskBootTrigger') { throw 'Action or boot trigger mismatch' }
+            $ready = $false
+            for ($i = 0; $i -lt 60; $i++) {
+              if ([IO.Directory]::GetFiles('\\.\pipe\') -contains '\\.\pipe\rs-search-T') { $ready = $true; break }
+              Start-Sleep -Seconds 1
+            }
+            if (!$ready) { Get-ScheduledTaskInfo -TaskName rs-search-T; throw 'Service did not open its pipe' }
+            if ((Get-ScheduledTask -TaskName rs-search-T).State -ne 'Running') { throw 'Service stopped' }
+            $result = & $exe -d T 'BudgetSample *.xlsb'
+            if ($LASTEXITCODE -or "$result" -notmatch 'T:\\BudgetSample\.xlsb') { throw 'Expected the original workbook file name' }
+            Write-Host 'PASS: boot trigger, owner, running service, live pipe and synthetic .xlsb file search'
+            $newTask = Export-ScheduledTask -TaskName rs-search-T
+            Reject-Request $exe T $sid
+            if ($before -ne (Export-ScheduledTask -TaskName rs-search-C) -or $newTask -ne (Export-ScheduledTask -TaskName rs-search-T)) { throw 'Existing task changed' }
+            Write-Host 'PASS: no replacement, disabled sibling unchanged'
+          } finally {
+            foreach ($name in @('rs-search-T','rs-search-C')) {
+              if (Get-ScheduledTask -TaskName $name -ErrorAction Ignore) {
+                Stop-ScheduledTask -TaskName $name
+                Unregister-ScheduledTask -TaskName $name -Confirm:$false
+              }
+            }
+            @("select vdisk file=""$disk""", 'detach vdisk','exit') | Set-Content -Encoding ascii $batch
+            diskpart /s $batch
+          }
+          exit 0
+  rendering:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify renderer tests on a clean Windows runner
+        run: |
+          cargo test --locked -p rtaskmgr-win32 --bin rtaskmgr-win32 -p topbar --bin topbar --no-fail-fast -- the_short_way_draws_what_drawtext_draws dwrite_side_clock_fits_without_clipping_at_every_bar_width_and_dpi
+
