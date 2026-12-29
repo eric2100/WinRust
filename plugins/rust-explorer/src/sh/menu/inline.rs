@@ -3,7 +3,7 @@ use super::*;
 /// Runs the shell menu synchronously on the current thread (used for MTP portable items whose IShellItem lives in main TLS, or fallback).
 pub(super) unsafe fn show_inline(hwnd: HWND, target: &MenuTarget, extra: &[(u32, &str)], pt: POINT, shift: bool, desktop: bool, themed: bool, undoable: bool) -> Result<MenuChoice> {
     unsafe {
-        let cm: IContextMenu = target.context_menu(hwnd, desktop)?;
+        let (cm, _site) = target.context_menu(hwnd, desktop)?;
         let menu = CreatePopupMenu()?;
         let mut popup = crate::menu::Popup::new(menu.0);
         query_shell_menu(&cm, menu, target.query_flags(shift))?;

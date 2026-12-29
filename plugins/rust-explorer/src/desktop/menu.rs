@@ -41,6 +41,7 @@ pub(crate) unsafe fn folder_commands(h: HWND, at: Option<POINT>, toolbar: bool) 
     let m = CreatePopupMenu();
     let mut layouts_menu = layouts::Menu::default();
     let mut apps = super::app_menu::Menu::default();
+    let mut custom_terms = Vec::new();
     // One row per family: two kinds of "new", five ways to open a terminal here, six switches of how the desktop looks.
     // A column of nineteen equal rows is read from the top every time; each family is a submenu now.
     let disk = env::var_os("ProgramFiles").map(|p| PathBuf::from(p).join(r"winrust-disk\wiztree.exe")).filter(|p| p.is_file());
@@ -60,8 +61,10 @@ pub(crate) unsafe fn folder_commands(h: HWND, at: Option<POINT>, toolbar: bool) 
         menu::item(term, 34, "\u{E7EF}", ps_admin_label(), false);
         if wt().is_some() { menu::item(term, 18, "\u{E756}", term_label(), false); }
         if code().is_some() { menu::item(term, 19, "\u{E943}", code_label(), false); }
+        custom_terms = terminals::append_bg_items(term);
         menu::submenu(m, "\u{E756}", t!("Терминал", "Terminal", ar: "الوحدة الطرفية", ja: "ターミナル", pt: "Terminal", zh: "在终端中打开", es: "Terminal", de: "Terminal", fr: "Terminal", tr: "Terminal", tw: "在終端機中開啟", uk: "Термінал", pl: "Terminal"), term);
     }
+    let goto_entries = goto::append_submenu(m, &[], Some(&dir));
     menu::sep(m);
     if !desk() {
         let sort = CreatePopupMenu();
@@ -181,6 +184,7 @@ pub(crate) unsafe fn folder_commands(h: HWND, at: Option<POINT>, toolbar: bool) 
     if id == 98 && toolbar { return sh::menu_settings(h); }
     if !desk() && id >= 0x9600 { return custom.apply(h, id as u32, &[cur_dir()]); }
     if apps.run(h, id) || choices.run_at(h, id, at) { return; }
+    if id > 0 && goto::is_goto_id(id as u32) { goto::execute(h, id as u32, &goto_entries, &[]); return; }
     let dir = cur_dir();
     match id {
         90 | 91 | 1000.. if desk() => return layouts_menu.run(h, id),
@@ -241,6 +245,7 @@ pub(crate) unsafe fn folder_commands(h: HWND, at: Option<POINT>, toolbar: bool) 
         15 => { flip_marker(&preview::off_marker()); preview::reset_off_cache(); }
         18 => open_term(h, &dir),
         19 => open_code(h, std::slice::from_ref(&dir)),
+        id if id > 0 && terminals::handle_id(h, id as u32, &custom_terms, &dir) => return,
         32 => flip_marker(&single_marker()),
         40..=43 => set_desktop_scale(DESKTOP_SIZES[id as usize - 40]), // keep saved icon positions, mapped to the new grid
         60..=62 if desk() => set_desktop_label_size(LABEL_SIZES[id as usize - 60]),
@@ -316,6 +321,14 @@ mod tests {
         assert!(!is_real_folder_bg(&dir.join("missing"), false));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn terminal_goto_and_first_layer_ids_do_not_overlap() {
+        for id in terminals::MENU_CUSTOM_TERM_BASE..=terminals::MENU_CUSTOM_TERM_EDIT {
+            assert!(!goto::is_goto_id(id), "Goto intercepts terminal command {id:#x}");
+        }
+        assert!(!goto::is_goto_id(0x9600));
     }
 
     #[test]

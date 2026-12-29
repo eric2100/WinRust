@@ -1,7 +1,7 @@
 use super::ole_pump::pump_ole_messages;
 use std::{ffi::c_void, path::{Path, PathBuf}};
 use windows::{core::*, Win32::{Foundation::*, System::Ole::*, UI::{Shell::*, WindowsAndMessaging::*}}};
-use super::{is_portable, bg_menu::folder_bg_context_menu, clip::{selection_ui, ui}, menu_util::{CMIC_MASK_ASYNCOK, CMIC_MASK_NOASYNC, QUERY_TIMEOUT_MS, MenuMessages, SHELL_MENU_BUSY, MENU_HOST_REG, MenuMessagesGuard, prepare_shell_menu, hide_shell_start_pins, hide_shell_pins, hide_shell_open_location, MenuChoice, command_verb, shell_verb_is_read_only, invoke_shell_verb, menu_host_proc, query_shell_menu}};
+use super::{is_portable, bg_menu::{BgSiteGuard, folder_bg_context_menu}, clip::{selection_ui, ui}, menu_util::{CMIC_MASK_ASYNCOK, CMIC_MASK_NOASYNC, QUERY_TIMEOUT_MS, MenuMessages, SHELL_MENU_BUSY, MENU_HOST_REG, MenuMessagesGuard, prepare_shell_menu, hide_shell_start_pins, hide_shell_pins, hide_shell_open_location, MenuChoice, command_verb, shell_verb_is_read_only, invoke_shell_verb, menu_host_proc, query_shell_menu}};
 #[cfg(test)]
 use super::menu_util::{is_plain_command, query_populated};
 
@@ -14,9 +14,9 @@ impl MenuTarget {
     fn is_portable(&self) -> bool {
         matches!(self, Self::Selection(paths) if paths.iter().any(is_portable))
     }
-    unsafe fn context_menu(&self, hwnd: HWND, desktop: bool) -> Result<IContextMenu> {
+    unsafe fn context_menu(&self, hwnd: HWND, desktop: bool) -> Result<(IContextMenu, BgSiteGuard)> {
         match self {
-            Self::Selection(paths) => selection_ui(hwnd, paths, desktop),
+            Self::Selection(paths) => selection_ui(hwnd, paths, desktop).map(|cm| (cm, BgSiteGuard::none())),
             Self::FolderBg(dir) => unsafe { folder_bg_context_menu(hwnd, dir) },
         }
     }
@@ -114,8 +114,9 @@ pub fn show_quick(h: *mut c_void, paths: &[PathBuf], extra: &[(u32, &str)], shor
     let mut result = show_impl(h, MenuTarget::Selection(paths.to_vec()), extra, at, true, shortcut, Some(shared.clone()));
     let mut state = std::mem::take(&mut *shared.lock().unwrap());
     if result.is_err() && !state.built {
-        let (id, shares) = crate::menus::quick_menu(h, paths, extra, shortcut, at, |m| unsafe { state.build(HMENU::default(), HMENU(m),kind(paths)) });
+        let (id, shares, goto_entries) = crate::menus::quick_menu(h, paths, extra, shortcut, at, |m| unsafe { state.build(HMENU::default(), HMENU(m),kind(paths)) });
         state.shares = shares;
+        state.goto_entries = goto_entries;
         result = Ok(if id == 0 { MenuChoice::Dismissed } else { MenuChoice::Custom(id) });
     }
     (result, state)
@@ -202,15 +203,15 @@ fn show_impl(h: *mut c_void, target: MenuTarget, extra: &[(u32, &str)], at: Opti
                 ev_w.set();
             };
 
-            let built = (|| -> Result<(IContextMenu, crate::menu::Popup, HMENU)> {
-                let cm: IContextMenu = target.context_menu(host, desktop)?;
+            let built = (|| -> Result<(IContextMenu, BgSiteGuard, crate::menu::Popup, HMENU)> {
+                let (cm, site) = target.context_menu(host, desktop)?;
                 let menu = CreatePopupMenu()?;
                 let popup = crate::menu::Popup::new(menu.0);
                 query_shell_menu(&cm, menu, target.query_flags(shift))?;
-                Ok((cm, popup, menu))
+                Ok((cm, site, popup, menu))
             })();
 
-            let (cm, mut popup, menu) = match built {
+            let (cm, _site, mut popup, menu) = match built {
                 Ok(v) => v,
                 Err(e) => { signal(Err(e)); return; }
             };
@@ -234,8 +235,9 @@ fn show_impl(h: *mut c_void, target: MenuTarget, extra: &[(u32, &str)], at: Opti
                 let mut state = QuickState::default();
                 let labels: Vec<_> = extra_owned.iter().map(|(id,t)| (*id,t.as_str())).collect();
                 let at = windows_sys::Win32::Foundation::POINT { x: pt.x, y: pt.y };
-                let (choice, shares) = crate::menus::quick_menu(host.0, paths_owned, &labels, shortcut, Some(at), |m| state.build(menu, HMENU(m),kind(paths_owned)));
+                let (choice, shares, goto_entries) = crate::menus::quick_menu(host.0, paths_owned, &labels, shortcut, Some(at), |m| state.build(menu, HMENU(m),kind(paths_owned)));
                 state.shares = shares;
+                state.goto_entries = goto_entries;
                 *q.lock().unwrap() = state;
                 choice as i32
             } else {
@@ -407,7 +409,7 @@ mod menu_hang_tests {
         std::fs::write(&bat, "@cd > \"%~dp0out.txt\"\r\n").unwrap();
         let target = MenuTarget::Selection(vec![bat]);
         unsafe {
-            let cm = target.context_menu(HWND::default(), false).unwrap();
+            let (cm, _site) = target.context_menu(HWND::default(), false).unwrap();
             let menu = CreatePopupMenu().unwrap();
             query_shell_menu(&cm, menu, CMF_NORMAL).unwrap();
             let id = (0..GetMenuItemCount(Some(menu))).map(|i| GetMenuItemID(menu, i) as i32)

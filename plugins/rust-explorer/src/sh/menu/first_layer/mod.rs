@@ -160,6 +160,7 @@ impl Drop for Icons {
 }
 #[derive(Default)]
 pub(crate) struct QuickState {
+    pub goto_entries: Vec<crate::goto::GotoEntry>,
     pub shares: Vec<crate::share::ShareEntry>,
     pub built: bool,
     apps: Vec<PathBuf>,
