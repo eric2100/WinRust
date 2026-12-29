@@ -1,12 +1,25 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 use super::{Data, Row, label, local_exe, matches_search, move_row, save};
 use crate::sh::{menu_text::*, native::*};
-use std::{path::Path, ptr::null_mut, sync::mpsc::Receiver};
+use std::{path::{Path, PathBuf}, ptr::null_mut, sync::mpsc::Receiver};
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows_sys::Win32::{
     Foundation::*,
     UI::{Controls::*, Input::KeyboardAndMouse::*, Shell::ExtractIconExW, WindowsAndMessaging::*},
 };
+fn seven_zip_icon(dirs: impl IntoIterator<Item = PathBuf>) -> Option<String> {
+    dirs.into_iter().map(|dir| dir.join("7zFM.exe")).find(|exe| local_exe(exe))
+        .and_then(|exe| exe.into_os_string().into_string().ok())
+}
+
+fn installed_seven_zip_icon() -> Option<String> {
+    let registered = ["Path64", "Path"].into_iter()
+        .filter_map(|name| winrust_common::reg::get_text(r"HKLM\SOFTWARE\7-Zip", name))
+        .map(PathBuf::from);
+    let fallback = std::env::var_os("ProgramFiles").map(|dir| PathBuf::from(dir).join("7-Zip"));
+    seven_zip_icon(registered.chain(fallback))
+}
+
 struct Editor {
     item: Row,
     used: Vec<Row>,
@@ -82,7 +95,7 @@ struct Page {
 impl Drop for Page {
     fn drop(&mut self) {
         unsafe {
-            if self.icons != 0 as _ {
+            if self.icons != 0 {
                 ImageList_Destroy(self.icons);
             }
         }
@@ -142,8 +155,12 @@ impl Page {
             if matches_search(label(&r.name), &q) {
                 self.left.push(i)
             }
+            let installed;
             let (key, path) = if r.name == "7-Zip" && r.path.is_empty() {
-                ("7-Zip", r"C:\Program Files\7-Zip\7zFM.exe")
+                if self.cache.contains_key("7-Zip") { continue; }
+                installed = installed_seven_zip_icon();
+                let Some(path) = installed.as_deref() else { continue };
+                ("7-Zip", path)
             } else {
                 (r.path.as_str(), r.path.as_str())
             };
@@ -275,4 +292,17 @@ pub(super) fn show(h: HWND, raw: Option<String>, data: Data, rx: Receiver<[Vec<S
     if dialog(h, &mut page, !winrust_common::style::style().light()) < 0 {
         crate::actions::warn(h, failed());
     }
+}
+
+#[test]
+fn seven_zip_icon_uses_installed_directory() {
+    let root = std::env::temp_dir().join(format!("WinRust-7zip-圖示-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let exe = root.join("7zFM.exe");
+    assert_eq!(seven_zip_icon([root.clone()]), None);
+    std::fs::write(&exe, []).unwrap();
+    let found = seven_zip_icon([root.join("missing"), root.clone()]);
+    std::fs::remove_file(&exe).unwrap();
+    std::fs::remove_dir(&root).unwrap();
+    assert_eq!(found.as_deref(), exe.to_str());
 }

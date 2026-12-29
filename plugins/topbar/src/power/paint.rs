@@ -65,12 +65,12 @@ fn lead_row(search: usize, taskview: bool, trash: bool) -> &'static [i32] {
 /// The gear, compressed buttons and power group can have three different slot sizes.
 /// Each caller restores the original font before the next lookup.
 unsafe fn navigation_font(cell: RECT, fallback: HFONT) -> HFONT {
-    let Some(px) = crate::paint::navigation_px(cell) else { return fallback };
+    let Some(px) = crate::paint::glyph_px(cell) else { return fallback };
     symbol_font(px, fallback)
 }
 
 /// The icon font at `px` device pixels, or `fallback`.
-pub(crate) unsafe fn symbol_font(px: i32, fallback: HFONT) -> HFONT {
+unsafe fn symbol_font(px: i32, fallback: HFONT) -> HFONT {
     thread_local! {
         static NAV_FONTS: Cell<[(u64, HFONT); 4]> = const { Cell::new([(0, null_mut()); 4]) };
     }

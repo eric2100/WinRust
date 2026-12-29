@@ -44,6 +44,9 @@ pub(crate) unsafe fn cleanup_inactive_style() {
 pub(crate) unsafe fn apply_style_change(hwnd: HWND) {
     let cur = (style(), i18n::style::glass_cfg().liquid);
     LAST_STYLE.set(Some(cur));
+    winrust_common::dwrite::invalidate_formats();
+    icon_contrast::clear_cache();
+    tray_grid::invalidate();
     cleanup_inactive_style();
     clear_clock_prefs();
     reload_icons();
@@ -145,6 +148,7 @@ pub(super) unsafe fn on_timer(hwnd: HWND, wp: WPARAM) {
         _ if wp == 3 => {
             tiler::watch();
             fs_update(hwnd);
+            paint::sync_opaque_maximized(hwnd);
         }
         _ if wp == tray::hover::TIMER => tray::hover::show(hwnd),
         _ if wp == 44 => edge_watch(hwnd),

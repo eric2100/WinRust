@@ -7,10 +7,7 @@ pub(super) unsafe fn show_inline(hwnd: HWND, target: &MenuTarget, extra: &[(u32,
         let menu = CreatePopupMenu()?;
         let mut popup = crate::menu::Popup::new(menu.0);
         query_shell_menu(&cm, menu, target.query_flags(shift))?;
-        strip_system_zip(menu);
-        if extra.iter().any(|&(id, _)| id == crate::MENU_PIN) { hide_shell_pins(&cm, menu); }
-        hide_shell_start_pins(&cm, menu);
-        insert_extra_items(menu, extra, target.extra_at_bottom());
+        prepare_shell_menu(&cm, menu, extra, target.extra_at_bottom());
         if themed { popup.apply_shell_theme(); }
         let msg = if crate::menu::themed_shell_active() { cm.cast::<IContextMenu3>().ok().map(MenuMessages::Themed) } else { None };
         let _guard = MenuMessagesGuard::set(msg.or_else(|| cm.cast::<IContextMenu2>().ok().map(MenuMessages::Native)));
