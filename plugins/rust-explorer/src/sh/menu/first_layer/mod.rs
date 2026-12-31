@@ -228,10 +228,11 @@ fn available(path: &Path) -> Vec<String> {
             return vec![];
         };
         let _guard = menu::Popup::new(m.0);
-        if query_shell_menu(&cm, m, CMF_NORMAL).is_err() {
+        let cms = ContextMenus::single(cm, BgSiteGuard::none());
+        if cms.populate(m, CMF_NORMAL).is_err() {
             return vec![];
         }
-        hide_shell_start_pins(&cm, m);
+        cms.hide_pins(m, false);
         entries(m).into_iter().map(|(_, name)| name).collect()
     }
 }
