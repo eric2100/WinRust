@@ -162,11 +162,14 @@ impl Drop for Icons {
 pub(crate) struct QuickState {
     pub goto_entries: Vec<crate::goto::GotoEntry>,
     pub shares: Vec<crate::share::ShareEntry>,
+    pub custom_choices: Vec<crate::context_menus::CustomChoice>,
     pub built: bool,
     apps: Vec<PathBuf>,
     icons: Icons,
 }
 impl QuickState {
+    pub(crate) fn is_app(id: u32) -> bool { (0x9600..=0x97ff).contains(&id) }
+
     pub(crate) unsafe fn build(&mut self, shell: HMENU, root: HMENU, kind: u8) {
         unsafe {
             self.built = true;

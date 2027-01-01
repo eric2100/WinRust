@@ -123,9 +123,10 @@ pub fn show_quick(h: *mut c_void, paths: &[PathBuf], extra: &[(u32, &str)], shor
     let mut result = show_impl(h, MenuTarget::Selection(paths.to_vec()), extra, at, true, shortcut, Some(shared.clone()));
     let mut state = std::mem::take(&mut *shared.lock().unwrap());
     if result.is_err() && !state.built {
-        let (id, shares, goto_entries) = crate::context_menus::quick_menu(h, paths, extra, shortcut, at, |m| unsafe { state.build(HMENU::default(), HMENU(m),kind(paths)) });
+        let (id, shares, goto_entries, custom_choices) = crate::context_menus::quick_menu(h, paths, extra, shortcut, at, |m| unsafe { state.build(HMENU::default(), HMENU(m),kind(paths)) });
         state.shares = shares;
         state.goto_entries = goto_entries;
+        state.custom_choices = custom_choices;
         result = Ok(if id == 0 { MenuChoice::Dismissed } else { MenuChoice::Custom(id) });
     }
     (result, state)
@@ -244,9 +245,10 @@ fn show_impl(h: *mut c_void, target: MenuTarget, extra: &[(u32, &str)], at: Opti
                 let mut state = QuickState::default();
                 let labels: Vec<_> = extra_owned.iter().map(|(id,t)| (*id,t.as_str())).collect();
                 let at = windows_sys::Win32::Foundation::POINT { x: pt.x, y: pt.y };
-                let (choice, shares, goto_entries) = crate::context_menus::quick_menu(host.0, paths_owned, &labels, shortcut, Some(at), |m| state.build(menu, HMENU(m),kind(paths_owned)));
+                let (choice, shares, goto_entries, custom_choices) = crate::context_menus::quick_menu(host.0, paths_owned, &labels, shortcut, Some(at), |m| state.build(menu, HMENU(m),kind(paths_owned)));
                 state.shares = shares;
                 state.goto_entries = goto_entries;
+                state.custom_choices = custom_choices;
                 *q.lock().unwrap() = state;
                 choice as i32
             } else {
@@ -653,9 +655,8 @@ mod menu_hang_tests {
             let mut verbs = Vec::new();
             for i in 0..count.max(0) {
                 let id = GetMenuItemID(menu, i);
-                if (1..=0x7FFF).contains(&id) {
-                    if let Some(v) = command_verb(&cm, id as i32) { verbs.push(v); }
-                }
+                if (1..=0x7FFF).contains(&id)
+                    && let Some(v) = command_verb(&cm, id as i32) { verbs.push(v); }
             }
             let _ = DestroyMenu(menu);
             let _ = std::fs::remove_dir_all(&d);

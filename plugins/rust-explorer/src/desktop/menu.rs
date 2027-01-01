@@ -191,7 +191,7 @@ pub(crate) unsafe fn folder_commands(h: HWND, at: Option<POINT>, toolbar: bool) 
     }
     let id = menu::track_at(h, m, at);
     if id == 98 && toolbar { return sh::menu_settings(h); }
-    if !desk() && id >= 0x9600 { return custom.apply(h, id as u32, &[cur_dir()]); }
+    if !desk() && sh::QuickState::is_app(id as u32) { return custom.apply(h, id as u32, &[cur_dir()]); }
     if apps.run(h, id) || choices.run_at(h, id, at) { return; }
     if id > 0 && goto::is_goto_id(id as u32) { goto::execute(h, id as u32, &goto_entries, &[]); return; }
     let dir = cur_dir();
@@ -334,7 +334,15 @@ mod tests {
         for id in terminals::MENU_CUSTOM_TERM_BASE..=terminals::MENU_CUSTOM_TERM_EDIT {
             assert!(!goto::is_goto_id(id), "Goto intercepts terminal command {id:#x}");
         }
-        assert!(!goto::is_goto_id(0x9600));
+        for id in 0x9300..=0x93ff {
+            assert!(!goto::is_goto_id(id), "Goto intercepts configured application {id:#x}");
+        }
+        for id in 0x9600..=0x97ff {
+            assert!(sh::QuickState::is_app(id));
+            assert!(!goto::is_goto_id(id));
+        }
+        assert!(!sh::QuickState::is_app(0x95ff));
+        assert!(!sh::QuickState::is_app(0x9800));
     }
 
     #[test]

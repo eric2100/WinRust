@@ -1,5 +1,28 @@
 use super::*;
 
+// Settings owns application entries for files and folders. Standalone Explorer
+// and folder-background commands still need the local editor.
+fn use_settings(scope: usize, installed: bool) -> bool { scope < 2 && installed }
+
+#[test]
+fn new_apps_use_the_shared_editor_when_available() {
+    assert!(use_settings(0, true));
+    assert!(use_settings(1, true));
+    assert!(!use_settings(2, true));
+    assert!(!use_settings(0, false));
+    assert!(!use_settings(1, false));
+}
+
+impl Page {
+    fn page_action(&self, u: &Ui) {
+        if use_settings(self.scope, winrust_common::install::settings_installed()) {
+            u.set(20, winrust_common::tr!("rust_settings.ctx_menu_items"));
+        } else {
+            u.set(20, &format!("＋  {}", add()));
+        }
+    }
+}
+
 impl Panel for Page {
     fn init(&mut self, u: &mut Ui) {
         unsafe {
@@ -61,13 +84,14 @@ impl Panel for Page {
                 }
             }
             SetWindowSubclass(u.get(31), Some(keys), 1, 0);
-            u.btn(20, &format!("＋  {}", add()), [24, 502, 266, 44]);
+            u.btn(20, "", [24, 502, 430, 44]);
             u.btn(21, "↑", [488, 502, 64, 44]);
             u.btn(22, "↓", [558, 502, 64, 44]);
             u.btn(23, &format!("⋯  {}", more()), [632, 502, 286, 44]);
             u.btn(24, reset(), [24, 570, 266, 46]);
             u.btn(2, cancel(), [548, 570, 176, 46]);
             u.btn(1, apply(), [738, 570, 180, 46]);
+            self.page_action(u);
             self.load(u);
             SetTimer(u.h, 1, 120, None);
         }
@@ -95,8 +119,15 @@ impl Panel for Page {
                 WM_COMMAND => match w {
                     10..=12 => {
                         self.scope = w - 10;
+                        self.page_action(u);
                         u.set(16, "");
                         self.load(u);
+                    }
+                    20 if use_settings(self.scope, winrust_common::install::settings_installed()) => {
+                        let exe = winrust_common::install::settings_exe();
+                        if !winrust_common::launch::executable_args(&exe, &["contextmenu"]) {
+                            u.info(openerror());
+                        }
                     }
                     20 => self.modify(u, None),
                     21 | 22 => {
@@ -147,11 +178,10 @@ impl Panel for Page {
                             let e = &*(l as *const NMLISTVIEW);
                             if e.uChanged & LVIF_STATE != 0
                                 && (e.uNewState ^ e.uOldState) & LVIS_STATEIMAGEMASK != 0
+                                && let Some(&i) = self.left.get(e.iItem as usize)
                             {
-                                if let Some(&i) = self.left.get(e.iItem as usize) {
-                                    self.data[self.scope][i].on = e.uNewState >> 12 == 2;
-                                    self.refresh(u);
-                                }
+                                self.data[self.scope][i].on = e.uNewState >> 12 == 2;
+                                self.refresh(u);
                             }
                         }
                         (31, NM_DBLCLK) | (31, NM_RCLICK) => self.actions(u),
