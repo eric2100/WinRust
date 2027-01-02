@@ -1,0 +1,74 @@
+name: QA 5546 installer trial
+on:
+  push:
+    branches: [qa/installer-selected-taskbar-trial]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    if: github.repository == 'eric2100/WinRust'
+    runs-on: windows-latest
+    timeout-minutes: 35
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      WINRUST_STUB_PAYLOAD: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: false
+      - name: Capture exact sources
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          "Candidate: ee3761de4886a83b3ee140ca3cc3a9bf352bb3a9; base: 016c5e14e7e52ebee81c681bf1e34592206aead0"
+          git show -s --format='%H %T %P' HEAD
+          if ($LASTEXITCODE) { throw 'git show failed' }
+          Copy-Item scripts/test-5546-ui.ps1 "$env:RUNNER_TEMP/test-5546-ui.ps1"
+          New-Item -ItemType Directory -Path "$env:RUNNER_TEMP/5546-evidence" -Force | Out-Null
+      - name: Reproduce from upstream base using installer UI
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git switch --detach 016c5e14e7e52ebee81c681bf1e34592206aead0
+          if ($LASTEXITCODE) { throw 'base checkout failed' }
+          cargo build --locked -p plugin-launcher
+          if ($LASTEXITCODE) { throw 'baseline build failed' }
+          Copy-Item target/debug/plugin-launcher.exe "$env:RUNNER_TEMP/trial-baseline.exe"
+          & "$env:RUNNER_TEMP/test-5546-ui.ps1" -Installer "$env:RUNNER_TEMP/trial-baseline.exe" -Variant before -Evidence "$env:RUNNER_TEMP/5546-evidence"
+          if (!$?) { throw 'baseline smoke failed' }
+      - name: Verify exact candidate using installer UI
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git switch --detach ee3761de4886a83b3ee140ca3cc3a9bf352bb3a9
+          if ($LASTEXITCODE) { throw 'candidate checkout failed' }
+          cargo build --locked -p plugin-launcher
+          if ($LASTEXITCODE) { throw 'candidate build failed' }
+          Copy-Item target/debug/plugin-launcher.exe "$env:RUNNER_TEMP/trial-candidate.exe"
+          & "$env:RUNNER_TEMP/test-5546-ui.ps1" -Installer "$env:RUNNER_TEMP/trial-candidate.exe" -Variant after -Evidence "$env:RUNNER_TEMP/5546-evidence"
+          if (!$?) { throw 'candidate smoke failed' }
+      - name: Installer Clippy, workspace package tests, and locale checks
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check.ps1 -p plugin-launcher
+          if ($LASTEXITCODE) { throw 'Installer package checks failed' }
+          python -X utf8 scripts/check-adr-lines.py --base HEAD^
+          if ($LASTEXITCODE) { throw 'ADR check failed' }
+          python -X utf8 scripts/check-locales.py
+          if ($LASTEXITCODE) { throw 'Locale check failed' }
+          python -X utf8 scripts/check-zh-cn.py
+          if ($LASTEXITCODE) { throw 'zh-CN check failed' }
+          python -X utf8 scripts/check-zh-tw.py
+          if ($LASTEXITCODE) { throw 'zh-TW check failed' }
+      - name: Upload smoke screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: installer-trial-5546-screenshots
+          path: ${{ runner.temp }}/5546-evidence
+          if-no-files-found: warn
