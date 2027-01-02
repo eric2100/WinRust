@@ -1,0 +1,149 @@
+name: Accepted contributions candidate build
+on:
+  push:
+    branches:
+      - qa/accepted-build-20270102-016c5e14
+    paths:
+      - '.github/workflows/accepted-candidate-build.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            arch: x64
+            machine: 34404
+          - os: windows-11-arm
+            arch: arm64
+            machine: 43620
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      WINRUST_DEV_BUILD: '0'
+      WINRUST_STUB_PAYLOAD: '0'
+      EXPECTED_SOURCE: 016c5e14e7e52ebee81c681bf1e34592206aead0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify exact accepted source (no candidate production delta)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $source = git rev-parse HEAD^
+          if ($LASTEXITCODE -ne 0 -or $source -ne $env:EXPECTED_SOURCE) { throw 'Unexpected parent source' }
+          $delta = @(git diff --name-only HEAD^ HEAD)
+          if ($LASTEXITCODE -ne 0 -or $delta.Count -ne 1 -or $delta[0] -ne '.github/workflows/accepted-candidate-build.yml') { throw 'Unexpected source delta' }
+          git log -2 --oneline
+      - name: Use available linker
+        shell: pwsh
+        run: |
+          if (Get-Command lld-link -ErrorAction SilentlyContinue) {
+            "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            "CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER=lld-link" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          }
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            plugins/rust-search
+          cache-all-crates: false
+          save-if: false
+      - name: Locale and ADR checks
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($script in @('check-zh-tw.py','check-zh-cn.py','test_check_locales.py','check-locales.py','test_check_adr_lines.py','test_dev_publish.py','check-adr-lines.py')) {
+            if ($script -eq 'check-adr-lines.py') { python -B -X utf8 "scripts/$script" --warn-only }
+            else { python -B -X utf8 "scripts/$script" }
+            if ($LASTEXITCODE -ne 0) { throw "$script failed" }
+          }
+      - name: Full native build (real embedded payload)
+        shell: pwsh
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-all.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Full build failed' }
+      - name: Verify each payload and installer PE machine
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $payload = @(Get-Content payload.txt | ForEach-Object { $_.Trim() } | Where-Object { $_ -and -not $_.StartsWith('#') } | ForEach-Object { ($_ -split '=',2)[0].Trim() })
+          if ($payload.Count -lt 20) { throw 'Payload unexpectedly incomplete' }
+          $files = @('target/release/plugin-launcher.exe') + @($payload | ForEach-Object { "payload/$_" })
+          foreach ($file in $files) {
+            $p = Get-Item -LiteralPath $file
+            $r = [IO.BinaryReader]::new([IO.File]::OpenRead($p.FullName))
+            try {
+              if ($r.ReadUInt16() -ne 0x5a4d) { throw "$file invalid DOS header" }
+              $r.BaseStream.Position = 0x3c
+              $pe = $r.ReadUInt32()
+              $r.BaseStream.Position = $pe
+              if ($r.ReadUInt32() -ne 0x4550) { throw "$file invalid PE signature" }
+              if ($r.ReadUInt16() -ne ${{ matrix.machine }}) { throw "$file wrong architecture" }
+              if ($p.Length -lt 1024) { throw "$file unexpectedly small" }
+            } finally { $r.Dispose() }
+            Write-Host "$file OK $($p.Length) bytes"
+          }
+      - name: WinTools shortcut regression
+        shell: pwsh
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-wintools-links.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Shortcut regression failed' }
+      - name: Official Clippy and workspace tests
+        shell: pwsh
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Workspace verification failed' }
+      - name: Read-only launcher CLI smoke test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = (Resolve-Path 'target/release/plugin-launcher.exe').Path
+          $out = Join-Path $env:RUNNER_TEMP 'winrust-accepted-preview.json'
+          $err = Join-Path $env:RUNNER_TEMP 'winrust-accepted-preview.err'
+          $process = Start-Process -FilePath $exe -ArgumentList @('install','topbar','--dry-run','--json') -NoNewWindow -Wait -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
+          if ($process.ExitCode -ne 0) { Get-Content $err; throw 'Preview failed' }
+          $result = Get-Content $out -Raw -Encoding UTF8 | ConvertFrom-Json
+          if (@($result.components | Where-Object { $_.name -eq 'topbar' }).Count -ne 1) { throw 'Expected topbar dry-run component not found' }
+          Write-Host 'Read-only launcher dry-run returned valid JSON; no install performed.'
+      - name: Package candidate with provenance and checksums
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = [regex]::Match((Get-Content Cargo.toml -Raw),'(?m)^version = "([^"]+)"').Groups[1].Value
+          if ($version -ne '0.9.1') { throw 'Unexpected source version' }
+          $dir = 'candidate'
+          New-Item -ItemType Directory -Path $dir | Out-Null
+          Copy-Item 'target/release/plugin-launcher.exe' "$dir/plugin-launcher.exe"
+          Copy-Item @('LICENSE-MIT','LICENSE-APACHE') $dir
+          $hash = (Get-FileHash "$dir/plugin-launcher.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  plugin-launcher.exe" | Set-Content "$dir/SHA256SUMS.txt" -Encoding utf8NoBOM
+          @(
+            'WinRust 流浪翰自製加強版候選 / unofficial accepted contributions build',
+            "Upstream version: $version",
+            "Upstream source: $env:EXPECTED_SOURCE",
+            "Build workflow commit: $env:GITHUB_SHA",
+            "Architecture: ${{ matrix.arch }}",
+            "Actions: https://github.com/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID",
+            "Accepted PRs included: #3489 #3714 #3780 #4619 #4598 #4810 (merged or author-confirmed squash).",
+            "No pending PR was cherry-picked. Production source identical to upstream commit.",
+            "No official dev release metadata, signing keys, or update channel changes. Unofficial test artifact; do not treat as a signed release.",
+            "Native build, PE payload checks, locale checks, WinTools shortcut regression, workspace tests, and read-only launcher preview passed.",
+            "Installation, shell replacement, and the user's physical Windows system were not tested.",
+            "SHA256: $hash"
+          ) | Set-Content "$dir/BUILD-INFO.txt" -Encoding utf8NoBOM
+          Get-Content "$dir/BUILD-INFO.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WinRust-0.9.1-eric-accepted-016c5e14-${{ matrix.arch }}
+          path: candidate/
+          if-no-files-found: error
+          retention-days: 14
