@@ -453,7 +453,7 @@ mod tests {
     }
 }
 
-# This is a separate test-only branch file. Nothing from it will be in the official PR.
+// This is a separate test-only branch file. Nothing from it will be in the official PR.
 #[cfg(test)]
 #[test]
 #[ignore = "isolated GitHub-hosted Windows runner only"]
