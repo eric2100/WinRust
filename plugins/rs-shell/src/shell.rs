@@ -475,8 +475,7 @@ fn real_win_e_ownership_and_input_5530() {
     const ID: i32 = 5530;
     let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
     let sleep = |ms| thread::sleep(Duration::from_millis(ms));
-    let register = || unsafe { RegisterHotKey(null_mut(), ID, mods | MOD_NOREPEAT, E) != 0 };
-    let unregister = || unsafe { assert_ne!(UnregisterHotKey(null_mut(), ID), 0); };
+    
     let enable = || sc::set(Action::ShellOpenFiles, binding).expect("enable Win+E");
     let disable = || sc::set(Action::ShellOpenFiles, NONE).expect("disable Win+E");
     sc::set(Action::ShellShowDesktop, NONE).unwrap();
@@ -499,8 +498,15 @@ fn real_win_e_ownership_and_input_5530() {
         let _desktop = RestoreDesktop(original as usize, desk as usize);
         assert_ne!(SetThreadDesktop(desk), 0, "SetThreadDesktop failed {}", GetLastError());
         assert_ne!(SwitchDesktop(desk), 0, "SwitchDesktop failed {}", GetLastError());
-        assert!(register(), "Win+E must be available initially on the disposable desktop: GetLastError={}", GetLastError());
-        println!("Native Win+E initially acquired by competitor");
+        let competitor = CreateWindowExW(WS_EX_APPWINDOW, wide("STATIC").as_ptr(), wide("WinRust hotkey competitor 5530").as_ptr(), WS_OVERLAPPEDWINDOW | WS_VISIBLE, 10, 10, 400, 240, null_mut(), null_mut(), null_mut(), null());
+        assert!(!competitor.is_null(), "competitor window missing: {}", GetLastError());
+        ShowWindow(competitor, SW_SHOW);
+        SetForegroundWindow(competitor);
+        SetFocus(competitor);
+        let register = || RegisterHotKey(competitor, ID, mods | MOD_NOREPEAT, E) != 0;
+        let unregister = || { assert_ne!(UnregisterHotKey(competitor, ID), 0); };
+        assert!(register(), "test chord must be available initially on the disposable desktop: GetLastError={}", GetLastError());
+        println!("Native chord initially acquired by competitor");
         let desk_id = desk as usize;
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let worker = thread::spawn(move || {
@@ -526,21 +532,21 @@ fn real_win_e_ownership_and_input_5530() {
         unregister();
         sync(WM_TIMER);
         assert!(register(), "disabled Win+E was re-grabbed after competitor release");
-        println!("Disabled pending binding never re-grabs Win+E");
+        println!("Disabled pending binding never re-grabs test chord");
         unregister();
         enable();
         sync(sc::msg());
         assert!(!register(), "shell should acquire enabled Win+E");
-        println!("Enabled shell owns real RegisterHotKey Win+E");
+        println!("Enabled shell owns real RegisterHotKey test chord");
         disable();
         sync(sc::msg());
         assert!(register(), "disabled binding must release Win+E to competitor");
-        println!("Disabled shell releases native Win+E immediately");
+        println!("Disabled shell releases native test chord immediately");
         sleep(31_500);
         unregister();
         sync(WM_TIMER);
         assert!(register(), "periodic retry re-grabbed disabled Win+E");
-        println!("Win+E remains available after real thirty-second timer and another retry");
+        println!("Test chord remains available after real thirty-second timer and another retry");
         let input = |vk, flags| INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, wScan: 0, dwFlags: flags, time: 0, dwExtraInfo: 0 } },
@@ -550,7 +556,13 @@ fn real_win_e_ownership_and_input_5530() {
         seq.extend([input(E as u16, 0), input(E as u16, KEYEVENTF_KEYUP)]);
         if alternate { seq.extend([input(VK_LMENU, KEYEVENTF_KEYUP), input(VK_LCONTROL, KEYEVENTF_KEYUP)]); }
         seq.push(input(VK_LWIN, KEYEVENTF_KEYUP | KEYEVENTF_EXTENDEDKEY));
-        assert_eq!(SendInput(seq.len() as u32, seq.as_ptr(), size_of::<INPUT>() as i32), seq.len() as u32, "SendInput failed");
+        SetForegroundWindow(competitor);
+        SetFocus(competitor);
+        let mut queued: MSG = std::mem::zeroed();
+        while PeekMessageW(&mut queued, null_mut(), 0, 0, PM_REMOVE) != 0 { TranslateMessage(&queued); DispatchMessageW(&queued); }
+        println!("Foreground competitor={} (alternate={alternate})", GetForegroundWindow() == competitor);
+        let injected = SendInput(seq.len() as u32, seq.as_ptr(), size_of::<INPUT>() as i32);
+        assert_eq!(injected, seq.len() as u32, "SendInput failed, GetLastError={}", GetLastError());
         let started = Instant::now();
         let mut m: MSG = std::mem::zeroed();
         loop {
@@ -566,5 +578,6 @@ fn real_win_e_ownership_and_input_5530() {
         unregister();
         assert_ne!(PostThreadMessageW(tid, WM_QUIT, 0, 0), 0);
         worker.join().unwrap();
+        DestroyWindow(competitor);
     }
 }
