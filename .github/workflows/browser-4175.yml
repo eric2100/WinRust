@@ -1,0 +1,54 @@
+name: WinRust 4175 real browser HWND comparison
+on:
+  push:
+    branches: [qa/4175-browser-windows-20270102]
+permissions:
+  contents: read
+jobs:
+  compare:
+    if: github.repository == 'eric2100/WinRust'
+    runs-on: windows-2025
+    timeout-minutes: 32
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build only the ignored native test harness
+        shell: pwsh
+        run: |
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Ephemeral runner required' }
+          Get-CimInstance Win32_OperatingSystem | Select-Object Caption,BuildNumber
+          rustc -V
+          python -V
+          if (Get-Command lld-link -ErrorAction SilentlyContinue) {
+            $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER='lld-link'
+          }
+          python -u qa4175/build.py
+      - name: Get official Brave x64 portable release
+        id: brave
+        if: success()
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP brave.zip
+          curl.exe -fLsS --retry 3 -o $zip https://github.com/brave/brave-browser/releases/download/v1.101.68/brave-v1.101.68-win32-x64.zip
+          if ($LASTEXITCODE -or (Get-FileHash $zip).Hash -ne '3b0d195a71f5264e5bd22195adc22cd7d97ec1189b217d6e9c1a7b1dab6db891') { throw 'Unverified Brave archive' }
+          $dir = Join-Path $env:RUNNER_TEMP brave
+          7z x -y "-o$dir" $zip | Out-Null
+          if ($LASTEXITCODE) { throw 'Brave extraction failed' }
+          $exe = Get-ChildItem $dir -Filter brave.exe -Recurse | Select-Object -First 1
+          if (!$exe) { throw 'No Brave executable' }
+          "BRAVE_BINARY=$($exe.FullName)" >> $env:GITHUB_ENV
+      - name: Chrome, Edge and Brave - live two-profile comparison
+        if: "!cancelled() && steps.brave.outcome != 'skipped'"
+        run: python -u qa4175/live.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: browser-4175-evidence
+          path: observations/*.json
+          retention-days: 14
+          if-no-files-found: warn
