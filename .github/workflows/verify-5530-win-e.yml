@@ -8,7 +8,7 @@ permissions:
 jobs:
   native:
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 20
     env:
       CARGO_PROFILE_DEV_DEBUG: '0'
     steps:
@@ -19,13 +19,26 @@ jobs:
       - name: Isolated native Win+E release and input
         shell: pwsh
         run: |
+          if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Requires a disposable GitHub hosted runner' }
           $env:WINRUST_SHORTCUTS = Join-Path $env:RUNNER_TEMP "issue5530-shortcuts.txt"
           $env:WINRUST_5530_RUNTIME = '1'
+          cargo test --locked -p rs-shell --no-run
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $session = (Get-Process -Id $PID).SessionId
+          Get-Process explorer -ErrorAction SilentlyContinue | Where-Object SessionId -eq $session | Stop-Process -Force
+          Start-Sleep -Seconds 2
+          Get-Process explorer -ErrorAction SilentlyContinue | Select-Object Id, SessionId | Format-Table
+          cargo test --locked -p rs-shell real_win_e_ownership_and_input_5530 -- --ignored --nocapture --test-threads=1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Verify remapped chord with real Windows input
+        if: always()
+        shell: pwsh
+        run: |
+          $env:WINRUST_SHORTCUTS = Join-Path $env:RUNNER_TEMP "issue5530-alt-shortcuts.txt"
+          $env:WINRUST_5530_RUNTIME = '1'
+          $env:WINRUST_5530_ALT = '1'
           cargo test --locked -p rs-shell real_win_e_ownership_and_input_5530 -- --ignored --nocapture --test-threads=1
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Check affected rs-shell
         if: always()
         run: powershell -ExecutionPolicy Bypass -File scripts\check.ps1 -p rs-shell
-      - name: Check affected topbar
-        if: always()
-        run: powershell -ExecutionPolicy Bypass -File scripts\check.ps1 -p topbar

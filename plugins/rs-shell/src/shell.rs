@@ -469,12 +469,15 @@ fn real_win_e_ownership_and_input_5530() {
     assert_eq!(std::env::var("WINRUST_5530_RUNTIME").as_deref(), Ok("1"));
     assert!(std::env::var_os("WINRUST_SHORTCUTS").is_some());
     const E: u32 = b'E' as u32;
+    let alternate = std::env::var("WINRUST_5530_ALT").as_deref() == Ok("1");
+    let mods = if alternate { MOD_WIN | sc::MOD_ALT | sc::MOD_CONTROL } else { MOD_WIN };
+    let binding = sc::Shortcut::new(mods, E);
     const ID: i32 = 5530;
     let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
     let sleep = |ms| thread::sleep(Duration::from_millis(ms));
-    let register = || unsafe { RegisterHotKey(null_mut(), ID, MOD_WIN | MOD_NOREPEAT, E) != 0 };
+    let register = || unsafe { RegisterHotKey(null_mut(), ID, mods | MOD_NOREPEAT, E) != 0 };
     let unregister = || unsafe { assert_ne!(UnregisterHotKey(null_mut(), ID), 0); };
-    let enable = || sc::set(Action::ShellOpenFiles, Action::ShellOpenFiles.default()).expect("enable Win+E");
+    let enable = || sc::set(Action::ShellOpenFiles, binding).expect("enable Win+E");
     let disable = || sc::set(Action::ShellOpenFiles, NONE).expect("disable Win+E");
     sc::set(Action::ShellShowDesktop, NONE).unwrap();
     enable();
@@ -542,20 +545,24 @@ fn real_win_e_ownership_and_input_5530() {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, wScan: 0, dwFlags: flags, time: 0, dwExtraInfo: 0 } },
         };
-        let seq = [input(VK_LWIN, KEYEVENTF_EXTENDEDKEY), input(E as u16, 0), input(E as u16, KEYEVENTF_KEYUP), input(VK_LWIN, KEYEVENTF_KEYUP | KEYEVENTF_EXTENDEDKEY)];
+        let mut seq = vec![input(VK_LWIN, KEYEVENTF_EXTENDEDKEY)];
+        if alternate { seq.extend([input(VK_LCONTROL, 0), input(VK_LMENU, 0)]); }
+        seq.extend([input(E as u16, 0), input(E as u16, KEYEVENTF_KEYUP)]);
+        if alternate { seq.extend([input(VK_LMENU, KEYEVENTF_KEYUP), input(VK_LCONTROL, KEYEVENTF_KEYUP)]); }
+        seq.push(input(VK_LWIN, KEYEVENTF_KEYUP | KEYEVENTF_EXTENDEDKEY));
         assert_eq!(SendInput(seq.len() as u32, seq.as_ptr(), size_of::<INPUT>() as i32), seq.len() as u32, "SendInput failed");
         let started = Instant::now();
         let mut m: MSG = std::mem::zeroed();
         loop {
             if PeekMessageW(&mut m, null_mut(), WM_HOTKEY, WM_HOTKEY, PM_REMOVE) != 0 && m.wParam == ID as usize {
-                assert_eq!(m.lParam as u32 & 0xF, MOD_WIN);
+                assert_eq!(m.lParam as u32 & 0xF, mods);
                 assert_eq!(m.lParam as u32 >> 16, E);
                 break;
             }
             assert!(started.elapsed() < Duration::from_secs(5), "competitor never received actual Win+E WM_HOTKEY");
             sleep(20);
         }
-        println!("PASS: SendInput Win+E delivered native WM_HOTKEY to competitor");
+        println!("PASS: SendInput delivered native WM_HOTKEY to competitor (mods={mods:#x}, vk={E:#x}, alternate={alternate})");
         unregister();
         assert_ne!(PostThreadMessageW(tid, WM_QUIT, 0, 0), 0);
         worker.join().unwrap();
