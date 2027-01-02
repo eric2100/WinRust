@@ -452,3 +452,112 @@ mod tests {
         assert_eq!(park_poll_wait_ms(500, false), 500);
     }
 }
+
+# This is a separate test-only branch file. Nothing from it will be in the official PR.
+#[cfg(test)]
+#[test]
+#[ignore = "isolated GitHub-hosted Windows runner only"]
+fn real_win_e_ownership_and_input_5530() {
+    use std::{ptr::{null, null_mut}, thread, time::{Duration, Instant}};
+    use winrust_common::shortcuts::{self as sc, Action, NONE, MOD_WIN};
+    use windows_sys::Win32::{
+        Foundation::GetLastError,
+        System::{StationsAndDesktops::*, Threading::{GetCurrentThreadId, GetCurrentProcessId}},
+        UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+    };
+    assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
+    assert_eq!(std::env::var("WINRUST_5530_RUNTIME").as_deref(), Ok("1"));
+    assert!(std::env::var_os("WINRUST_SHORTCUTS").is_some());
+    const E: u32 = b'E' as u32;
+    const ID: i32 = 5530;
+    let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
+    let sleep = |ms| thread::sleep(Duration::from_millis(ms));
+    let register = || unsafe { RegisterHotKey(null_mut(), ID, MOD_WIN | MOD_NOREPEAT, E) != 0 };
+    let unregister = || unsafe { assert_ne!(UnregisterHotKey(null_mut(), ID), 0); };
+    let enable = || sc::set(Action::ShellOpenFiles, Action::ShellOpenFiles.default()).expect("enable Win+E");
+    let disable = || sc::set(Action::ShellOpenFiles, NONE).expect("disable Win+E");
+    sc::set(Action::ShellShowDesktop, NONE).unwrap();
+    enable();
+    unsafe {
+        let original = GetThreadDesktop(GetCurrentThreadId());
+        let desk = CreateDesktopW(wide(&format!("WinRust5530-{}", GetCurrentProcessId())).as_ptr(),
+            null(), null(), 0, DESKTOP_CREATEWINDOW | DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS | DESKTOP_SWITCHDESKTOP, null());
+        assert!(!desk.is_null(), "CreateDesktopW failed {}", GetLastError());
+        struct RestoreDesktop(usize, usize);
+        impl Drop for RestoreDesktop {
+            fn drop(&mut self) {
+                unsafe {
+                    SwitchDesktop(self.0 as _);
+                    SetThreadDesktop(self.0 as _);
+                    CloseDesktop(self.1 as _);
+                }
+            }
+        }
+        let _desktop = RestoreDesktop(original as usize, desk as usize);
+        assert_ne!(SetThreadDesktop(desk), 0, "SetThreadDesktop failed {}", GetLastError());
+        assert_ne!(SwitchDesktop(desk), 0, "SwitchDesktop failed {}", GetLastError());
+        assert!(register(), "Win+E must be available initially on the disposable desktop: GetLastError={}", GetLastError());
+        println!("Native Win+E initially acquired by competitor");
+        let desk_id = desk as usize;
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let worker = thread::spawn(move || {
+            assert_ne!(SetThreadDesktop(desk_id as _), 0);
+            tx.send(GetCurrentThreadId()).unwrap();
+            hotkey_loop();
+        });
+        let tid = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let start = Instant::now();
+        let hwnd = loop {
+            let h = FindWindowW(wide("rs_shell_msg").as_ptr(), null());
+            if !h.is_null() { break h; }
+            assert!(start.elapsed() < Duration::from_secs(10), "shell hotkey window missing");
+            sleep(50);
+        };
+        let sync = |msg| {
+            let mut result = 0usize;
+            assert_ne!(SendMessageTimeoutW(hwnd, msg, 0, 0, SMTO_ABORTIFHUNG, 5_000, &mut result), 0, "no hotkey window response");
+        };
+        sync(WM_TIMER);
+        disable();
+        sync(sc::msg());
+        unregister();
+        sync(WM_TIMER);
+        assert!(register(), "disabled Win+E was re-grabbed after competitor release");
+        println!("Disabled pending binding never re-grabs Win+E");
+        unregister();
+        enable();
+        sync(sc::msg());
+        assert!(!register(), "shell should acquire enabled Win+E");
+        println!("Enabled shell owns real RegisterHotKey Win+E");
+        disable();
+        sync(sc::msg());
+        assert!(register(), "disabled binding must release Win+E to competitor");
+        println!("Disabled shell releases native Win+E immediately");
+        sleep(31_500);
+        unregister();
+        sync(WM_TIMER);
+        assert!(register(), "periodic retry re-grabbed disabled Win+E");
+        println!("Win+E remains available after real thirty-second timer and another retry");
+        let input = |vk, flags| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, wScan: 0, dwFlags: flags, time: 0, dwExtraInfo: 0 } },
+        };
+        let seq = [input(VK_LWIN, KEYEVENTF_EXTENDEDKEY), input(E as u16, 0), input(E as u16, KEYEVENTF_KEYUP), input(VK_LWIN, KEYEVENTF_KEYUP | KEYEVENTF_EXTENDEDKEY)];
+        assert_eq!(SendInput(seq.len() as u32, seq.as_ptr(), size_of::<INPUT>() as i32), seq.len() as u32, "SendInput failed");
+        let started = Instant::now();
+        let mut m: MSG = std::mem::zeroed();
+        loop {
+            if PeekMessageW(&mut m, null_mut(), WM_HOTKEY, WM_HOTKEY, PM_REMOVE) != 0 && m.wParam == ID as usize {
+                assert_eq!(m.lParam as u32 & 0xF, MOD_WIN);
+                assert_eq!(m.lParam as u32 >> 16, E);
+                break;
+            }
+            assert!(started.elapsed() < Duration::from_secs(5), "competitor never received actual Win+E WM_HOTKEY");
+            sleep(20);
+        }
+        println!("PASS: SendInput Win+E delivered native WM_HOTKEY to competitor");
+        unregister();
+        assert_ne!(PostThreadMessageW(tid, WM_QUIT, 0, 0), 0);
+        worker.join().unwrap();
+    }
+}
