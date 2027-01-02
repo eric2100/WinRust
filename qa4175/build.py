@@ -15,7 +15,7 @@ assert os.environ.get('RUNNER_ENVIRONMENT') == 'github-hosted' and os.name == 'n
 
 
 def compile_all():
-    LAB.mkdir()
+    LAB.mkdir(exist_ok=True)
     target = LAB/'target'
     os.environ['CARGO_TARGET_DIR'] = str(target)
     for key, sha in REVS.items():
@@ -43,13 +43,16 @@ def compile_all():
         for line in proc.stdout.splitlines():
             data = json.loads(line)
             if (data.get('reason') == 'compiler-artifact' and data['target']['name'] == 'topbar'
-                    and data['profile']['test'] and data.get('executable')):
+                    and data['profile']['test'] and data['target']['kind']==['bin'] and data.get('executable')):
                 candidates.append(Path(data['executable']))
         exe, = candidates
-        assert exe.parent.name == 'deps' and exe.name.startswith('topbar-')
+        print('Cargo test artifact:', exe)
+        assert exe.is_file() and exe.suffix.lower()=='.exe' and exe.resolve().is_relative_to(target.resolve())
         dest = LAB/(key+'.exe')
         shutil.copyfile(exe,dest)
-        assert (TEST+': test').encode() in sp.check_output([dest,'--list','--ignored','--exact',TEST])
+        listing=sp.check_output([dest,'--list','--ignored','--exact',TEST],timeout=40)
+        print('Selected test',listing[:250])
+        assert TEST.encode() in listing
         print('READY', key)
 
 
